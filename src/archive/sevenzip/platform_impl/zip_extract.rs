@@ -336,6 +336,7 @@ pub(super) fn extract(
     cancel: &CancellationToken,
 ) -> ArchiveResult<Option<OperationSummary>> {
     check_cancel(cancel)?;
+    let includes = options.selection.matcher();
     let zone_identifier =
         crate::archive::zone_identifier::ZoneIdentifier::read(path, options.copy_zone_identifier)?;
     let input = ZipInput::open(path, cancel)?;
@@ -385,6 +386,7 @@ pub(super) fn extract(
             Path::new(&name),
             kind,
             options,
+            &includes,
             &mut compatibility,
         )?
         else {

@@ -136,10 +136,7 @@ pub(super) fn start_extract(
     progress_window: Rc<RefCell<Option<ProgressWindow>>>,
 ) {
     let mut options = options;
-    let (hint_entries, hint_bytes) =
-        extraction_progress_hints(state.listing.borrow().as_deref(), &options.selection);
-    options.total_entries_hint = hint_entries;
-    options.total_bytes_hint = hint_bytes;
+    let listing = state.listing.borrow().clone();
     let progress_title = progress_title_with_filename("Extracting archive", &archive);
     let archive_display = archive.display().to_string();
     let (cancel, weak_progress) = match begin_progress_window_operation(
@@ -171,6 +168,9 @@ pub(super) fn start_extract(
         update_progress_window_details(&weak_progress_updates, snapshot)
     };
     std::thread::spawn(move || {
+        (options.total_entries_hint, options.total_bytes_hint) =
+            extraction_progress_hints(listing.as_deref(), &options.selection, &cancel);
+        drop(listing);
         let result = engine.extract(
             &archive,
             &destination,
@@ -358,28 +358,30 @@ pub(super) fn start_test(
 fn extraction_progress_hints(
     listing: Option<&crate::archive::ArchiveListing>,
     selection: &ExtractSelection,
+    cancel: &CancellationToken,
 ) -> (Option<u64>, Option<u64>) {
     let Some(listing) = listing else {
         return (None, None);
     };
+    if matches!(selection, ExtractSelection::All) {
+        return (
+            Some(listing.entries.len() as u64),
+            Some(listing.total_uncompressed_size),
+        );
+    }
+    let includes = selection.matcher();
     let mut entries = 0u64;
     let mut bytes = 0u64;
     for entry in &listing.entries {
-        let path = normalize_hint_path(&entry.path);
-        if selection.includes(&path) {
+        if cancel.is_cancelled() {
+            return (None, None);
+        }
+        if includes(&entry.path) {
             entries = entries.saturating_add(1);
             bytes = bytes.saturating_add(entry.size.unwrap_or(0));
         }
     }
     (Some(entries), Some(bytes))
-}
-
-fn normalize_hint_path(path: &Path) -> PathBuf {
-    path.to_string_lossy()
-        .replace('\\', "/")
-        .split('/')
-        .filter(|part| !part.is_empty() && *part != ".")
-        .collect()
 }
 
 /// Starts an operation from the main UI but renders progress in the same

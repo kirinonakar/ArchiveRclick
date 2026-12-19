@@ -268,6 +268,31 @@ pub(crate) fn temporary_file(directory: &Path) -> ArchiveResult<TemporaryPath> {
 }
 
 pub(crate) fn install_temporary(root: &Path, temporary: &Path, target: &Path) -> ArchiveResult<()> {
+    move_output(root, temporary, target, true)
+}
+
+pub(crate) fn move_output(
+    root: &Path,
+    temporary: &Path,
+    target: &Path,
+    replace: bool,
+) -> ArchiveResult<()> {
+    // A scanner or another reader may briefly hold a handle without delete sharing.
+    // Revalidate on each attempt and never unlink the original as a fallback.
+    let mut delays = [10, 25, 50, 100, 200].into_iter();
+    loop {
+        match move_once(root, temporary, target, replace) {
+            Err(ArchiveError::Io { source, .. })
+                if matches!(source.raw_os_error(), Some(5 | 32 | 33)) && delays.len() > 0 =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(delays.next().unwrap()));
+            }
+            result => return result,
+        }
+    }
+}
+
+fn move_once(root: &Path, temporary: &Path, target: &Path, replace: bool) -> ArchiveResult<()> {
     ensure_no_reparse_ancestors(root, target)?;
     let target_parent = target
         .parent()
@@ -301,7 +326,12 @@ pub(crate) fn install_temporary(root: &Path, temporary: &Path, target: &Path) ->
         MoveFileExW(
             existing.as_ptr(),
             replacement.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            MOVEFILE_WRITE_THROUGH
+                | if replace {
+                    MOVEFILE_REPLACE_EXISTING
+                } else {
+                    0
+                },
         )
     };
     if moved != 0 {

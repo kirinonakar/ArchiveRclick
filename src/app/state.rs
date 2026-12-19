@@ -33,11 +33,12 @@ const ARCHIVE_ORDER: usize = usize::MAX;
 pub(crate) struct ArchiveRowModel {
     listing: Rc<RefCell<Option<Arc<ArchiveListing>>>>,
     display: Rc<RefCell<Vec<DisplayEntry>>>,
-    selected: Rc<RefCell<HashSet<PathBuf>>>,
+    selected: Rc<RefCell<Arc<HashSet<PathBuf>>>>,
     selection_anchor: Rc<RefCell<Option<PathBuf>>>,
     current_folder: Rc<RefCell<PathBuf>>,
     sort_column: Rc<Cell<usize>>,
     sort_ascending: Rc<Cell<bool>>,
+    sorting: Cell<bool>,
     notify: ModelNotify,
 }
 
@@ -45,7 +46,7 @@ impl ArchiveRowModel {
     pub(crate) fn new(
         listing: Rc<RefCell<Option<Arc<ArchiveListing>>>>,
         display: Rc<RefCell<Vec<DisplayEntry>>>,
-        selected: Rc<RefCell<HashSet<PathBuf>>>,
+        selected: Rc<RefCell<Arc<HashSet<PathBuf>>>>,
         selection_anchor: Rc<RefCell<Option<PathBuf>>>,
         current_folder: Rc<RefCell<PathBuf>>,
         sort_column: Rc<Cell<usize>>,
@@ -59,6 +60,7 @@ impl ArchiveRowModel {
             current_folder,
             sort_column,
             sort_ascending,
+            sorting: Cell::new(false),
             notify: ModelNotify::default(),
         }
     }
@@ -73,7 +75,8 @@ impl ArchiveRowModel {
             return;
         };
         let path = entry.relative_path.clone();
-        let mut selected = self.selected.borrow_mut();
+        let mut guard = self.selected.borrow_mut();
+        let selected = Arc::make_mut(&mut guard);
         let anchor = extend
             .then(|| self.selection_anchor.borrow().clone())
             .flatten()
@@ -102,7 +105,7 @@ impl ArchiveRowModel {
         } else {
             false
         };
-        drop(selected);
+        drop(guard);
         *self.selection_anchor.borrow_mut() = Some(path);
         // Keep ordinary clicks as a row-level update so the list item remains
         // stable long enough for TouchArea to recognize a second click.
@@ -122,12 +125,13 @@ impl ArchiveRowModel {
             return false;
         };
         let path = entry.relative_path.clone();
-        let mut selected = self.selected.borrow_mut();
+        let mut guard = self.selected.borrow_mut();
+        let selected = Arc::make_mut(&mut guard);
         if !selected.contains(&path) {
             selected.clear();
             selected.insert(path.clone());
         }
-        drop(selected);
+        drop(guard);
         *self.selection_anchor.borrow_mut() = Some(path);
         self.notify.reset();
         true
@@ -138,16 +142,17 @@ impl ArchiveRowModel {
             self.selection_anchor.borrow_mut().take();
             return;
         }
-        self.selected.borrow_mut().clear();
+        *self.selected.borrow_mut() = Arc::new(HashSet::new());
         self.selection_anchor.borrow_mut().take();
         self.notify.reset();
     }
 
     pub(crate) fn select_all_visible(&self) {
         let display = self.display.borrow();
-        let mut selected = self.selected.borrow_mut();
+        let mut guard = self.selected.borrow_mut();
+        let selected = Arc::make_mut(&mut guard);
         selected.extend(display.iter().map(|entry| entry.relative_path.clone()));
-        drop(selected);
+        drop(guard);
         self.notify.reset();
     }
 
@@ -167,21 +172,67 @@ impl ArchiveRowModel {
         display: Vec<DisplayEntry>,
         current_folder: PathBuf,
     ) {
+        self.sorting.set(false);
         *self.listing.borrow_mut() = Some(Arc::new(listing));
         *self.display.borrow_mut() = display;
         *self.current_folder.borrow_mut() = current_folder;
-        self.selected.borrow_mut().clear();
+        *self.selected.borrow_mut() = Arc::new(HashSet::new());
         self.selection_anchor.borrow_mut().take();
         self.notify.reset();
     }
 
     pub(crate) fn clear_listing(&self) {
+        self.sorting.set(false);
         *self.listing.borrow_mut() = None;
         self.display.borrow_mut().clear();
         self.current_folder.borrow_mut().clear();
-        self.selected.borrow_mut().clear();
+        *self.selected.borrow_mut() = Arc::new(HashSet::new());
         self.selection_anchor.borrow_mut().take();
         self.notify.reset();
+    }
+
+    pub(crate) fn request_sort(&self, weak: slint::Weak<crate::AppWindow>) {
+        use slint::ComponentHandle;
+        let Some(listing) = self.listing.borrow().clone() else {
+            return;
+        };
+        if listing.entries.len() < 4096 {
+            self.rebuild_display();
+            return;
+        }
+        // Coalesce rapid column changes. A newly opened archive owns a new Arc.
+        if self.sorting.replace(true) {
+            return;
+        }
+        let folder = self.current_folder.borrow().clone();
+        let key = (self.sort_column.get(), self.sort_ascending.get());
+        std::thread::spawn(move || {
+            let display = build_display_entries(&listing, &folder, key.0, key.1);
+            let source = Arc::downgrade(&listing);
+            drop(listing);
+            let _ = weak.upgrade_in_event_loop(move |ui| {
+                let model = ui.get_archive_rows();
+                let Some(rows) = model.as_any().downcast_ref::<ArchiveRowModel>() else {
+                    return;
+                };
+                if !rows.listing.borrow().as_ref().is_some_and(|current| {
+                    std::sync::Weak::ptr_eq(&source, &Arc::downgrade(current))
+                }) {
+                    return;
+                }
+                rows.sorting.set(false);
+                if key != (rows.sort_column.get(), rows.sort_ascending.get())
+                    || folder != *rows.current_folder.borrow()
+                {
+                    rayon::spawn(move || drop(display));
+                    rows.request_sort(ui.as_weak());
+                    return;
+                }
+                let previous = rows.display.replace(display);
+                rayon::spawn(move || drop(previous));
+                rows.notify.reset();
+            });
+        });
     }
 
     pub(crate) fn rebuild_display(&self) {
@@ -258,7 +309,7 @@ pub(crate) struct AppState {
     // while a mouse gesture is being handled on the UI thread.
     pub(crate) listing: Rc<RefCell<Option<Arc<ArchiveListing>>>>,
     pub(crate) display: Rc<RefCell<Vec<DisplayEntry>>>,
-    pub(crate) selected: Rc<RefCell<HashSet<PathBuf>>>,
+    pub(crate) selected: Rc<RefCell<Arc<HashSet<PathBuf>>>>,
     pub(crate) current_folder: Rc<RefCell<PathBuf>>,
     pub(crate) sort_column: Rc<Cell<usize>>,
     pub(crate) sort_ascending: Rc<Cell<bool>>,
@@ -275,7 +326,7 @@ impl AppState {
     pub(crate) fn new() -> Self {
         let listing = Rc::new(RefCell::new(None));
         let display = Rc::new(RefCell::new(Vec::new()));
-        let selected = Rc::new(RefCell::new(HashSet::new()));
+        let selected = Rc::new(RefCell::new(Arc::new(HashSet::new())));
         let selection_anchor = Rc::new(RefCell::new(None));
         let current_folder = Rc::new(RefCell::new(PathBuf::new()));
         let sort_column = Rc::new(Cell::new(0));
@@ -306,6 +357,7 @@ impl AppState {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn rebuild_display(&self) {
         self.rows.rebuild_display();
     }
@@ -322,6 +374,7 @@ impl AppState {
         entry.is_folder.then(|| entry.relative_path.clone())
     }
 
+    #[cfg(test)]
     pub(crate) fn selected_paths(&self) -> Vec<PathBuf> {
         self.selected.borrow().iter().cloned().collect()
     }
@@ -474,8 +527,8 @@ fn is_executable_name(name: &str) -> bool {
 }
 
 const ARCHIVE_FILE_EXTENSIONS: &[&str] = &[
-    ".zip", ".zipx", ".7z", ".rar", ".tar", ".gz", ".bz2", ".xz", ".zst", ".cab", ".lha",
-    ".lzh", ".tgz", ".tbz2", ".txz", ".iso", ".img",
+    ".zip", ".zipx", ".7z", ".rar", ".tar", ".gz", ".bz2", ".xz", ".zst", ".cab", ".lha", ".lzh",
+    ".tgz", ".tbz2", ".txz", ".iso", ".img",
 ];
 
 fn is_archive_name(name: &str) -> bool {
@@ -606,6 +659,80 @@ mod tests {
         (0..state.rows.row_count())
             .map(|row| state.rows.row_data(row).unwrap().name.to_string())
             .collect()
+    }
+
+    #[test]
+    fn large_sort_keeps_rows_visible_and_applies_latest_request() {
+        // The threaded Slint backend owns a process-wide event-loop proxy.
+        const CHILD: &str = "ARCHIVERCLICK_SORT_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "app::state::tests::large_sort_keeps_rows_visible_and_applies_latest_request",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        use slint::ComponentHandle;
+        slint::platform::set_platform(Box::new(i_slint_backend_testing::TestingBackend::new(
+            i_slint_backend_testing::TestingBackendOptions {
+                threading: true,
+                renderer_name: Some("software".into()),
+                ..Default::default()
+            },
+        )))
+        .unwrap();
+        let ui = crate::AppWindow::new().unwrap();
+        let state = AppState::new();
+        ui.set_archive_rows(slint::ModelRc::from(state.rows.clone()));
+        install_listing(
+            &state,
+            listing(
+                (0..5000)
+                    .map(|i| {
+                        entry(
+                            &format!("{i:04}"),
+                            ArchiveEntryKind::File,
+                            Some((i + 1) % 5000),
+                            None,
+                        )
+                    })
+                    .collect(),
+            ),
+        );
+        state.sort_ascending.set(false);
+        state.rows.request_sort(ui.as_weak());
+        state.sort_column.set(1);
+        state.rows.request_sort(ui.as_weak());
+        assert_eq!(state.display.borrow()[0].name, "0000");
+        let rows = state.rows.clone();
+        let timer = slint::Timer::default();
+        let start = std::time::Instant::now();
+        timer.start(
+            slint::TimerMode::Repeated,
+            std::time::Duration::from_millis(10),
+            move || {
+                assert!(start.elapsed().as_secs() < 10);
+                if !rows.sorting.get() {
+                    slint::quit_event_loop().unwrap();
+                }
+            },
+        );
+        ui.show().unwrap();
+        slint::run_event_loop().unwrap();
+        timer.stop();
+        assert_eq!(state.display.borrow()[0].name, "4998");
+        ui.hide().unwrap();
     }
 
     #[test]
@@ -757,7 +884,10 @@ mod tests {
             assert!(super::is_executable_name(name), "expected {name} to match");
         }
         for name in ["notes.txt", "program.exe.bak", "script.psm1"] {
-            assert!(!super::is_executable_name(name), "expected {name} not to match");
+            assert!(
+                !super::is_executable_name(name),
+                "expected {name} not to match"
+            );
         }
     }
 
@@ -774,7 +904,10 @@ mod tests {
             assert!(super::is_archive_name(name), "expected {name} to match");
         }
         for name in ["notes.txt", "backup.zip.bak", "backup.tar.001"] {
-            assert!(!super::is_archive_name(name), "expected {name} not to match");
+            assert!(
+                !super::is_archive_name(name),
+                "expected {name} not to match"
+            );
         }
     }
 }

@@ -450,6 +450,7 @@ impl ArchiveEngine for LibArchiveEngine {
         cancel: &CancellationToken,
     ) -> ArchiveResult<OperationSummary> {
         check_cancel(cancel)?;
+        let includes = options.selection.matcher();
         if options.incompatible_names == crate::archive::UnsupportedEntryPolicy::Fail
             || options.unsupported_entries == crate::archive::UnsupportedEntryPolicy::Fail
         {
@@ -474,6 +475,7 @@ impl ArchiveEngine for LibArchiveEngine {
                     &entry.path,
                     entry.kind,
                     options,
+                    &includes,
                     &mut ignored,
                 )?;
                 if entry.kind == ArchiveEntryKind::File {
@@ -535,6 +537,7 @@ impl ArchiveEngine for LibArchiveEngine {
                 &entry.path,
                 entry.kind,
                 options,
+                &includes,
                 &mut summary,
             )?;
             let Some(relative) = relative else {

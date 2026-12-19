@@ -28,7 +28,7 @@ pub(super) fn wire(
                     };
 
                 let selection = if selected_only {
-                    let paths = state.selected_paths();
+                    let paths = Arc::clone(&state.selected.borrow());
                     if paths.is_empty() {
                         show_ui_error(
                             &weak,
@@ -37,7 +37,7 @@ pub(super) fn wire(
                         );
                         return;
                     }
-                    ExtractSelection::Paths(paths)
+                    ExtractSelection::Indexed(paths)
                 } else {
                     ExtractSelection::All
                 };

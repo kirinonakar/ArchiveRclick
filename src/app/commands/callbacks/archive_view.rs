@@ -219,7 +219,7 @@ pub(super) fn wire(
                 ui.set_sort_column(column as i32);
                 ui.set_sort_ascending(state.sort_ascending.get());
             }
-            state.rebuild_display();
+            state.rows.request_sort(weak.clone());
         });
     }
 

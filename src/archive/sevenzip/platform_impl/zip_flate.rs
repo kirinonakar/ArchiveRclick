@@ -261,6 +261,9 @@ pub(super) fn create(
             .ok_or_else(|| ArchiveError::InvalidInput("destination has no file name".into()))?,
     );
     ensure_no_reparse_ancestors(&parent, &target)?;
+    if options.split_size.is_some() {
+        super::file_ops::check_split_destination(&parent, &target)?;
+    }
     let (items, total) = collect_sources(files, &target, options.preserve_root, cancel)?;
     // Reject duplicate archive names before creating output or starting workers.
     let mut names = HashSet::new();
@@ -357,8 +360,8 @@ pub(super) fn create(
     ensure_no_reparse_ancestors(&parent, &target)?;
     match output {
         Output::Single(file) => {
-            file.persist(&target)
-                .map_err(|e| ArchiveError::io(&target, e.error))?;
+            let temp = file.into_temp_path();
+            super::file_ops::install_temporary(&parent, &temp, &target)?;
         }
         Output::Split(mut volumes) => {
             volumes.close_files();

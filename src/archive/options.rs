@@ -1,6 +1,8 @@
 use std::{
+    collections::HashSet,
     fmt,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,12 +26,27 @@ pub enum ExtractSelection {
     #[default]
     All,
     Paths(Vec<PathBuf>),
+    /// Immutable snapshot shared with the GUI or prepared by the CLI.
+    Indexed(Arc<HashSet<PathBuf>>),
 }
 
 impl ExtractSelection {
+    /// Compile legacy vector selections once per extraction without copying paths.
+    pub(crate) fn matcher(&self) -> impl Fn(&Path) -> bool + '_ {
+        let index = match self {
+            Self::Paths(paths) => Some(paths.iter().map(PathBuf::as_path).collect::<HashSet<_>>()),
+            _ => None,
+        };
+        move |candidate| match &index {
+            Some(paths) => candidate.ancestors().any(|p| paths.contains(p)),
+            None => self.includes(candidate),
+        }
+    }
+
     pub fn includes(&self, candidate: &Path) -> bool {
         match self {
             Self::All => true,
+            Self::Indexed(paths) => candidate.ancestors().any(|p| paths.contains(p)),
             Self::Paths(paths) => paths
                 .iter()
                 .any(|selected| candidate == selected || candidate.starts_with(selected)),
@@ -460,8 +477,27 @@ impl Default for CreateOptions {
 
 #[cfg(test)]
 mod tests {
-    use super::{CreateOptions, ExtractOptions, VolumeSizePreset};
+    use super::{
+        Arc, CreateOptions, ExtractOptions, ExtractSelection, Path, PathBuf, VolumeSizePreset,
+    };
     use super::{VOLUME_CUSTOM_UI_INDEX, parse_volume_size};
+
+    #[test]
+    fn large_selection_matches_only_exact_paths_and_descendants() {
+        let paths: Vec<_> = (0..10000)
+            .map(|i| PathBuf::from(format!("root/{i}")))
+            .collect();
+        let indexed = ExtractSelection::Indexed(Arc::new(paths.iter().cloned().collect()));
+        for selection in [indexed, ExtractSelection::Paths(paths)] {
+            let includes = selection.matcher();
+            for i in 0..10000 {
+                assert!(includes(Path::new(&format!("root/{i}/nested/item"))));
+            }
+            assert!(includes(Path::new("root/99")));
+            assert!(!includes(Path::new("root/99999")));
+            assert!(!includes(Path::new("root")));
+        }
+    }
 
     #[test]
     fn zip_backend_defaults_and_roundtrips() {

@@ -41,6 +41,8 @@ It works without installing `7z.exe`. Keep the DLL shipped with the executable i
   These checks cannot reserve disk space against other processes or filesystem overhead.
   A disk-full error leaves completed files in place and removes incomplete output.
 - Supports `-mx=0`~`-mx=9`, `-mmt=on|off|<number>`, `-mhe=on|off`, `-v100m`, etc.
+- An empty or whitespace-only @listfile returns exit code 7. Omit file arguments to select everything.
+- Split creation requires a new base name. Existing numbered parts, including isolated .002 files, are preserved. If publication fails, the program rolls back newly installed parts and reports any files it cannot restore.
 - Supports `*`, `?`, and UTF-8 `@listfile`. When creating, use wildcards only in the last path element.
   Directory inputs include their sub-items, and `-r` expands the wildcard search scope.
 - Arguments after `--` are not interpreted as options. Wrap paths containing spaces in quotes.
@@ -67,12 +69,12 @@ After installing the MSIX, you can call it from a terminal using the execution a
 `-zip-backend=7z|zlib-ng|zlib-rs` selects the ZIP creation/extraction engine for that command.
 An explicit value overrides the saved Settings > ZIP backend preference. When
 omitted, the saved preference is used; unset or unrecognized saved settings use
-`7z`. Other archive formats, listing, and integrity tests retain the
+`zlib-rs`. Other archive formats, listing, and integrity tests retain the
 existing engines. Invalid CLI backend names return exit code 7.
 
-- `7z` (default): the existing native engine and compression behavior.
+- `7z`: the existing native engine and compression behavior.
 - `zlib-ng`: flate2 with its native `zlib-ng` backend, statically linked.
-- `zlib-rs`: flate2 with its Rust `zlib-rs` backend.
+- `zlib-rs` (default): flate2 with its Rust `zlib-rs` backend.
 
 Both flate2 choices support levels 0–9 (0 stores without compression), AES-256
 passwords (ASCII, matching the native ZIP writer), ZIP64, Unicode names, empty directories, and the existing numbered

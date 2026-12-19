@@ -10,12 +10,13 @@ pub(crate) fn selected_path(
     path: &Path,
     kind: ArchiveEntryKind,
     options: &ExtractOptions,
+    includes: &impl Fn(&Path) -> bool,
     summary: &mut OperationSummary,
 ) -> ArchiveResult<Option<PathBuf>> {
     // Traversal is fatal even in an unselected or incompatible entry. Check the
     // entire raw path before looking at any Windows component restrictions.
     let relative = traversal_checked_path(path)?;
-    if !options.selection.includes(&relative) {
+    if !includes(&relative) {
         return Ok(None);
     }
     let relative = match safe_relative_path(path) {

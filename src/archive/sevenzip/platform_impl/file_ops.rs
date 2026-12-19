@@ -96,6 +96,73 @@ mod replacement_tests {
     use super::*;
 
     #[test]
+    fn split_conflicts_preserve_base_and_isolated_parts() {
+        let work = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(work.path()).unwrap();
+        let target = root.join("out.zip");
+        let temp = root.join("stage");
+        fs::write(&temp, b"new").unwrap();
+        for name in ["OUT.zip.002", "out.zip.1000", "out.zip"] {
+            let original = root.join(name);
+            fs::write(&original, b"original").unwrap();
+            assert!(
+                install_temporary_volumes(&root, std::slice::from_ref(&temp), &target).is_err()
+            );
+            assert_eq!(fs::read(&original).unwrap(), b"original");
+            assert_eq!(fs::read(&temp).unwrap(), b"new");
+            assert!(!root.join("out.zip.001").exists());
+            fs::remove_file(original).unwrap();
+        }
+    }
+
+    #[test]
+    fn failed_split_publication_rolls_back_later_parts() {
+        let work = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(work.path()).unwrap();
+        let stage = root.join("stage");
+        fs::create_dir(&stage).unwrap();
+        let parts = [
+            stage.join("missing"),
+            stage.join("second"),
+            stage.join("third"),
+        ];
+        for part in &parts[1..] {
+            fs::write(part, b"new").unwrap();
+        }
+        let target = root.join("out.7z");
+        assert!(install_temporary_volumes(&root, &parts, &target).is_err());
+        for i in 1..=3 {
+            assert!(!volume_part_path(&target, i).exists());
+        }
+        for part in &parts[1..] {
+            assert_eq!(fs::read(part).unwrap(), b"new");
+        }
+    }
+
+    #[test]
+    fn replacement_retries_a_temporary_exclusive_lock() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let work = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(work.path()).unwrap();
+        let target = root.join("locked");
+        let temp = root.join("new");
+        fs::write(&target, b"before").unwrap();
+        fs::write(&temp, b"after").unwrap();
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&target)
+            .unwrap();
+        let worker = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            drop(lock);
+        });
+        install_temporary(&root, &temp, &target).unwrap();
+        worker.join().unwrap();
+        assert_eq!(fs::read(target).unwrap(), b"after");
+    }
+
+    #[test]
     fn failed_install_preserves_existing_file_and_success_replaces_it() {
         let work = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(work.path()).unwrap();
@@ -112,73 +179,71 @@ mod replacement_tests {
     }
 }
 
+/// Even a lone .002 may be the user's only remaining copy. Never infer ownership
+/// from a suffix. Check before compression and again just before publication.
+pub(super) fn check_split_destination(root: &Path, target: &Path) -> ArchiveResult<()> {
+    let conflict = |path: &Path| {
+        ArchiveError::InvalidInput(format!(
+            "Split archive output already exists: {}. Choose a new name.",
+            path.display()
+        ))
+    };
+    match fs::symlink_metadata(target) {
+        Ok(_) => return Err(conflict(target)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(ArchiveError::io(target, e)),
+    }
+    let base = target
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_lowercase();
+    for entry in fs::read_dir(root).map_err(|e| ArchiveError::io(root, e))? {
+        let entry = entry.map_err(|e| ArchiveError::io(root, e))?;
+        let name = entry.file_name();
+        let text = name.to_string_lossy();
+        if let Some((stem, suffix)) = text.rsplit_once('.')
+            && suffix.len() >= 3
+            && suffix.bytes().all(|b| b.is_ascii_digit())
+            && stem.to_lowercase() == base
+        {
+            return Err(conflict(&entry.path()));
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn install_temporary_volumes(
     root: &Path,
     temporary_paths: &[PathBuf],
     target: &Path,
 ) -> ArchiveResult<()> {
-    let cleanup_installed = |paths: &[PathBuf]| {
-        for path in paths {
-            let _ = fs::remove_file(path);
-        }
-    };
-    let mut installed = Vec::with_capacity(temporary_paths.len());
-    for (index, temporary) in temporary_paths.iter().enumerate() {
-        let index = u32::try_from(index + 1)
-            .map_err(|_| ArchiveError::LimitExceeded("too many output volumes".to_owned()))?;
-        let destination = volume_part_path(target, index);
-        if let Err(error) = install_temporary(root, temporary, &destination) {
-            cleanup_installed(&installed);
+    use crate::archive::libarchive::output::move_output;
+    if temporary_paths.is_empty() || temporary_paths.len() > u16::MAX as usize {
+        return Err(ArchiveError::InvalidInput(
+            "Invalid output volume count".into(),
+        ));
+    }
+    check_split_destination(root, target)?;
+    // Publish .001 last. No-replace moves also protect files appearing after
+    // preflight. Roll back into the caller's staging area for normal cleanup.
+    for i in (0..temporary_paths.len()).rev() {
+        let destination = volume_part_path(target, i as u32 + 1);
+        if let Err(error) = move_output(root, &temporary_paths[i], &destination, false) {
+            let mut failures = Vec::new();
+            for (j, temp) in temporary_paths.iter().enumerate().skip(i + 1) {
+                let installed = volume_part_path(target, j as u32 + 1);
+                if let Err(e) = move_output(root, &installed, temp, false) {
+                    failures.push(format!("{} ({e})", installed.display()));
+                }
+            }
+            if !failures.is_empty() {
+                return Err(ArchiveError::SevenZip(format!(
+                    "{error}. Could not roll back: {}",
+                    failures.join(", ")
+                )));
+            }
             return Err(error);
-        }
-        installed.push(destination);
-    }
-
-    // A previous archive may have had more parts. Remove only the
-    // contiguous, conventionally named suffix after the newly installed
-    // set so stale volumes cannot be mistaken for part of this archive.
-    let mut index = u32::try_from(temporary_paths.len() + 1)
-        .map_err(|_| ArchiveError::LimitExceeded("too many output volumes".to_owned()))?;
-    while index <= u32::from(u16::MAX) {
-        let stale = volume_part_path(target, index);
-        match fs::symlink_metadata(&stale) {
-            Ok(metadata) => {
-                if is_reparse(&metadata) {
-                    cleanup_installed(&installed);
-                    return Err(ArchiveError::ReparsePoint(stale));
-                }
-                if let Err(error) = fs::remove_file(&stale) {
-                    cleanup_installed(&installed);
-                    return Err(ArchiveError::io(&stale, error));
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
-            Err(error) => {
-                cleanup_installed(&installed);
-                return Err(ArchiveError::io(&stale, error));
-            }
-        }
-        index = index.saturating_add(1);
-    }
-
-    // A previous unsplit archive can have the same base name.  A split
-    // result owns that name's volume set, so remove the obsolete base
-    // file after all new parts have been installed successfully.
-    match fs::symlink_metadata(target) {
-        Ok(metadata) => {
-            if is_reparse(&metadata) {
-                cleanup_installed(&installed);
-                return Err(ArchiveError::ReparsePoint(target.to_owned()));
-            }
-            if let Err(error) = fs::remove_file(target) {
-                cleanup_installed(&installed);
-                return Err(ArchiveError::io(target, error));
-            }
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            cleanup_installed(&installed);
-            return Err(ArchiveError::io(target, error));
         }
     }
     Ok(())

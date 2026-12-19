@@ -5,6 +5,7 @@ use archive_rclick_core::{
     tasks::{CancellationToken, ProgressSnapshot},
 };
 use std::{
+    collections::HashSet,
     fs,
     io::{self, IsTerminal, Write},
     path::{Path, PathBuf},
@@ -263,13 +264,18 @@ fn parse(raw: Vec<String>) -> Result<Args, (i32, String)> {
     for path in positional {
         if let Some(list) = path.strip_prefix('@') {
             let text = fs::read_to_string(list).map_err(failure)?;
+            let before = args.files.len();
             args.files.extend(
                 text.trim_start_matches('\u{feff}')
                     .lines()
                     .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.trim_matches('"').to_owned()),
+                    .map(|s| s.trim_matches('"'))
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned),
             );
+            if args.files.len() == before {
+                return Err(usage(format!("Empty file list: {list}")));
+            }
         } else {
             args.files.push(path);
         }
@@ -278,10 +284,17 @@ fn parse(raw: Vec<String>) -> Result<Args, (i32, String)> {
 }
 
 /// 7-Zip style wildcard matching, including extensionless files for *.*.
-fn wildcard(pattern: &str, value: &str) -> bool {
-    let pattern = if pattern == "*.*" { "*" } else { pattern };
-    let p: Vec<char> = pattern.replace('\\', "/").to_lowercase().chars().collect();
-    let v: Vec<char> = value.replace('\\', "/").to_lowercase().chars().collect();
+fn normalized(value: &str) -> String {
+    value.replace('\\', "/").to_lowercase()
+}
+
+fn compile_mask(pattern: &str) -> Vec<char> {
+    normalized(if pattern == "*.*" { "*" } else { pattern })
+        .chars()
+        .collect()
+}
+
+fn wildcard(p: &[char], v: &[char]) -> bool {
     let (mut i, mut j, mut star, mut retry) = (0, 0, None, 0);
     while j < v.len() {
         if i < p.len() && (p[i] == '?' || p[i] == v[j]) {
@@ -304,6 +317,50 @@ fn wildcard(pattern: &str, value: &str) -> bool {
     }
     i == p.len()
 }
+// Keep exact file matching case-insensitive and directory prefix matching
+// component-based, as in the original per-pattern scan.
+#[derive(Default)]
+struct Filters {
+    names: HashSet<String>,
+    prefixes: HashSet<PathBuf>,
+    masks: Vec<Vec<char>>,
+}
+
+impl Filters {
+    fn new(patterns: &[String]) -> Self {
+        let mut filters = Self::default();
+        for pattern in patterns {
+            if pattern.contains(['*', '?']) {
+                filters.masks.push(compile_mask(pattern));
+            } else {
+                filters.names.insert(normalized(pattern));
+                filters.prefixes.insert(PathBuf::from(pattern));
+            }
+        }
+        filters
+    }
+
+    fn matches_name(&self, value: &str) -> bool {
+        let name = normalized(value);
+        if self.names.contains(&name) {
+            return true;
+        }
+        if self.masks.is_empty() {
+            return false;
+        }
+        let chars: Vec<_> = name.chars().collect();
+        self.masks.iter().any(|mask| wildcard(mask, &chars))
+    }
+
+    fn matches(&self, entry: &ArchiveEntry, recursive: bool) -> bool {
+        self.matches_name(&entry.display_path)
+            || (recursive
+                && self.matches_name(&entry.path.file_name().unwrap_or_default().to_string_lossy()))
+            || (!self.prefixes.is_empty()
+                && entry.path.ancestors().any(|p| self.prefixes.contains(p)))
+    }
+}
+
 fn expand(pattern: &str, recursive: bool) -> Result<Vec<PathBuf>, (i32, String)> {
     if !pattern.contains(['*', '?']) && pattern != "." {
         return Ok(vec![PathBuf::from(pattern)]);
@@ -324,6 +381,7 @@ fn expand(pattern: &str, recursive: bool) -> Result<Vec<PathBuf>, (i32, String)>
     if parent.to_string_lossy().contains(['*', '?']) {
         return Err(usage("Wildcards in directory components are not supported"));
     }
+    let mask = compile_mask(mask);
     let mut pending = vec![parent.to_owned()];
     let mut found = Vec::new();
     while let Some(dir) = pending.pop() {
@@ -337,7 +395,12 @@ fn expand(pattern: &str, recursive: bool) -> Result<Vec<PathBuf>, (i32, String)>
                     continue;
                 }
             }
-            if wildcard(mask, &item.file_name().to_string_lossy()) {
+            if wildcard(
+                &mask,
+                &normalized(&item.file_name().to_string_lossy())
+                    .chars()
+                    .collect::<Vec<_>>(),
+            ) {
                 found.push(item.path());
             } else if recursive && metadata.is_dir() {
                 pending.push(item.path());
@@ -447,80 +510,64 @@ fn run(mut args: Args) -> Result<i32, (i32, String)> {
             )
             .map_err(archive_error)?,
         _ => {
-            let listing = engine
-                .list(
-                    &args.archive,
-                    args.extract.password.as_deref(),
-                    0,
-                    &progress,
-                    &cancel,
-                )
-                .map_err(archive_error)?;
-            let selected: Vec<_> = listing
-                .entries
-                .iter()
-                .filter(|entry| {
-                    args.files.is_empty()
-                        || args.files.iter().any(|p| {
-                            wildcard(p, &entry.display_path)
-                                || (args.recursive
-                                    && wildcard(
-                                        p,
-                                        &entry
-                                            .path
-                                            .file_name()
-                                            .unwrap_or_default()
-                                            .to_string_lossy(),
-                                    ))
-                                || entry.path.starts_with(Path::new(p))
-                        })
-                })
-                .collect();
-            if args.command == "l" {
-                println!(
-                    "\nPath = {}\nType = {}\n",
-                    args.archive.display(),
-                    listing.format_name
-                );
-                for e in &selected {
-                    if args.technical {
-                        println!(
-                            "Path = {}\nSize = {}\nPacked Size = {}\nFolder = {}\nEncrypted = {}\n",
-                            e.display_path,
-                            e.size.unwrap_or(0),
-                            e.compressed_size.unwrap_or(0),
-                            if e.kind == ArchiveEntryKind::Directory {
-                                "+"
-                            } else {
-                                "-"
-                            },
-                            if e.encrypted { "+" } else { "-" }
-                        );
-                    } else {
-                        println!(
-                            "{:>12}  {}  {}",
-                            e.size.unwrap_or(0),
-                            if e.kind == ArchiveEntryKind::Directory {
-                                "D"
-                            } else {
-                                "F"
-                            },
-                            e.display_path
-                        );
+            if args.command == "l" || !args.files.is_empty() {
+                let listing = engine
+                    .list(
+                        &args.archive,
+                        args.extract.password.as_deref(),
+                        0,
+                        &progress,
+                        &cancel,
+                    )
+                    .map_err(archive_error)?;
+                let filters = Filters::new(&args.files);
+                let selected = listing.entries.into_iter().filter(|entry| {
+                    args.files.is_empty() || filters.matches(entry, args.recursive)
+                });
+                if args.command == "l" {
+                    println!(
+                        "\nPath = {}\nType = {}\n",
+                        args.archive.display(),
+                        listing.format_name
+                    );
+                    for e in selected {
+                        if args.technical {
+                            println!(
+                                "Path = {}\nSize = {}\nPacked Size = {}\nFolder = {}\nEncrypted = {}\n",
+                                e.display_path,
+                                e.size.unwrap_or(0),
+                                e.compressed_size.unwrap_or(0),
+                                if e.kind == ArchiveEntryKind::Directory {
+                                    "+"
+                                } else {
+                                    "-"
+                                },
+                                if e.encrypted { "+" } else { "-" }
+                            );
+                        } else {
+                            println!(
+                                "{:>12}  {}  {}",
+                                e.size.unwrap_or(0),
+                                if e.kind == ArchiveEntryKind::Directory {
+                                    "D"
+                                } else {
+                                    "F"
+                                },
+                                e.display_path
+                            );
+                        }
                     }
+                    if let Some(warning) = listing.warning {
+                        eprintln!("WARNING: {warning}");
+                        return Ok(1);
+                    }
+                    return Ok(0);
                 }
-                if let Some(warning) = listing.warning {
-                    eprintln!("WARNING: {warning}");
-                    return Ok(1);
-                }
-                return Ok(0);
-            }
-            if !args.files.is_empty() {
-                if selected.is_empty() {
+                let paths: HashSet<_> = selected.map(|e| e.path).collect();
+                if paths.is_empty() {
                     return Err(failure("No archive entries match the file filters"));
                 }
-                args.extract.selection =
-                    ExtractSelection::Paths(selected.iter().map(|e| e.path.clone()).collect());
+                args.extract.selection = ExtractSelection::Indexed(paths.into());
             }
             args.extract.flatten_paths = args.command == "e";
             engine
@@ -570,6 +617,26 @@ fn main() {
 #[cfg(test)]
 mod zip_backend_tests {
     use super::*;
+
+    #[test]
+    fn empty_lists_never_expand_to_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let list = dir.path().join("list.txt");
+        for text in ["", "\u{feff} \r\n\t", "\"\"\n\"  \""] {
+            fs::write(&list, text).unwrap();
+            for command in ["a", "x", "e", "l"] {
+                let err = parse(vec![
+                    command.into(),
+                    "test.zip".into(),
+                    format!("@{}", list.display()),
+                ])
+                .err()
+                .unwrap();
+                assert_eq!(err.0, 7);
+                assert!(err.1.contains("Empty file list"));
+            }
+        }
+    }
 
     #[test]
     fn extraction_limits_are_configurable_and_reject_invalid_values() {

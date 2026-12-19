@@ -99,6 +99,17 @@ try {
     [IO.File]::WriteAllText((Join-Path $scratch 'files.txt'), '"input folder\한글.txt"')
     Invoke-Cli @('a', 'list.zip', '@files.txt') | Out-Null
     Invoke-Cli @('t', 'list.zip') | Out-Null
+    [IO.File]::WriteAllText((Join-Path $scratch 'empty-list.txt'), "  ")
+    Invoke-Cli @('a', 'empty.zip', '@empty-list.txt') -ExpectedExit 7 | Out-Null
+    Invoke-Cli @('x', 'sample.zip', '@empty-list.txt', '-oempty-out') -ExpectedExit 7 | Out-Null
+    if ((Test-Path (Join-Path $scratch 'empty.zip')) -or (Test-Path (Join-Path $scratch 'empty-out'))) { throw 'Empty list produced output' }
+    foreach ($type in @('zip','7z')) {
+        [IO.File]::WriteAllText((Join-Path $scratch "existing.$type.002"), 'original')
+        Invoke-Cli @('a', "existing.$type", 'random.bin', '-v2k') -ExpectedExit 2 | Out-Null
+        Assert-Content "existing.$type.002" 'original'
+        if (Test-Path (Join-Path $scratch "existing.$type.001")) { throw 'Split conflict left a partial archive' }
+    }
+    Write-Host 'PASS empty lists and split volume conflicts'
     Invoke-Cli @('a', 'default', 'random.bin') | Out-Null
     if (-not (Test-Path -LiteralPath (Join-Path $scratch 'default.7z'))) { throw 'Missing default extension' }
     Invoke-Cli @('t', 'missing.7z') -ExpectedExit 2 | Out-Null

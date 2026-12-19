@@ -72,7 +72,7 @@ fn start_archive_drag_with(
     };
     let archive = listing.archive_path.clone();
     let current_folder = state.current_folder.borrow().clone();
-    let selection = state.selected_paths();
+    let selection = Arc::clone(&state.selected.borrow());
     if selection.is_empty() {
         return;
     }
@@ -85,7 +85,7 @@ fn start_archive_drag_with(
         copy_zone_identifier: platform::load_copy_zone_identifier_preference(),
         zip_backend: ZipBackend::from_registry_key(&platform::load_zip_backend_preference()),
         threads: ThreadCount::from_registry_key(&platform::load_thread_preference()),
-        selection: ExtractSelection::Paths(selection),
+        selection: ExtractSelection::Indexed(selection),
         password,
         conflict_policy: InitialConflictPolicy::OverwriteAll,
         pathname_codepage: pathname_codepage(ui.get_encoding_selection()),
@@ -260,15 +260,7 @@ fn drag_files(
 ) -> Result<Vec<DragFile>, String> {
     use crate::archive::{ArchiveEntryKind, safe_relative_path};
     let mut files = std::collections::BTreeMap::new();
-    let selected = match selection {
-        ExtractSelection::All => None,
-        ExtractSelection::Paths(paths) => Some(
-            paths
-                .iter()
-                .map(PathBuf::as_path)
-                .collect::<std::collections::HashSet<_>>(),
-        ),
-    };
+    let includes = selection.matcher();
     for entry in &listing.entries {
         if cancel.is_cancelled() {
             return Err(ArchiveError::Cancelled.to_string());
@@ -278,9 +270,7 @@ fn drag_files(
             Err(ArchiveError::IncompatibleEntryPath(_)) => continue,
             Err(error) => return Err(error.to_string()),
         };
-        if !selected
-            .as_ref()
-            .is_none_or(|paths| path.ancestors().any(|parent| paths.contains(parent)))
+        if !includes(&path)
             || !matches!(
                 entry.kind,
                 ArchiveEntryKind::File | ArchiveEntryKind::Directory
@@ -475,11 +465,11 @@ mod tests {
         ) -> ArchiveResult<OperationSummary> {
             assert_ne!(std::thread::current().id(), self.ui_thread);
             *self.staging.lock().unwrap() = Some(destination.to_owned());
-            let ExtractSelection::Paths(paths) = &options.selection else {
+            let ExtractSelection::Indexed(paths) = &options.selection else {
                 panic!()
             };
             assert_eq!(paths.len(), 512);
-            for path in paths {
+            for path in paths.iter() {
                 fs::write(destination.join(path), b"payload").unwrap();
             }
             let mut snapshot = ProgressSnapshot::new(ProgressPhase::Extracting);
@@ -519,7 +509,7 @@ mod tests {
         };
         for index in 0..512 {
             let path = PathBuf::from(format!("selected-{index}.txt"));
-            state.selected.borrow_mut().insert(path.clone());
+            Arc::make_mut(&mut state.selected.borrow_mut()).insert(path.clone());
             listing.entries.push(ArchiveEntry {
                 index,
                 path: path.clone(),

@@ -483,6 +483,7 @@ impl ArchiveEngine for SevenZipEngine {
         cancel: &CancellationToken,
     ) -> ArchiveResult<OperationSummary> {
         check_cancel(cancel)?;
+        let includes = options.selection.matcher();
         let _ = file_length(archive)?;
         let format = read_format(archive)?;
         let resolved = read_path(archive, format, cancel)?;
@@ -562,6 +563,7 @@ impl ArchiveEngine for SevenZipEngine {
                 &entry.path,
                 entry.kind,
                 options,
+                &includes,
                 &mut compatibility,
             )?;
             let include = candidate.is_some()
@@ -756,6 +758,9 @@ impl ArchiveEngine for SevenZipEngine {
             .ok_or_else(|| ArchiveError::InvalidInput("destination has no file name".to_owned()))?;
         let final_destination = parent.join(file_name);
         ensure_no_reparse_ancestors(&parent, &final_destination)?;
+        if options.split_size.is_some() {
+            super::file_ops::check_split_destination(&parent, &final_destination)?;
+        }
 
         let (mut items, total_bytes) =
             collect_sources(files, &final_destination, options.preserve_root, cancel)?;
