@@ -25,6 +25,12 @@ Additional ZIP changes:
 - `pooled_deflate.rs`: thread-local allocation caches (one context per backend),
   reset between independent members. Uses flate2's public `Compress` APIs;
   backend choice is explicit for every writer, never a global selector.
+- `write.rs` and `pooled_deflate.rs`: `DeflateChunk` uses a raw DEFLATE sync
+  flush per independent chunk. `write_deflate_chunk` combines CRCs in order
+  and writes through the existing encryption layer. Only the enclosing entry
+  encoder emits the final block. `DeflateChunk::stored` splits uncompressed
+  payloads into non-final stored blocks of up to 65,535 bytes each. Append
+  chunks before ordinary stream writes.
 - `read/mod.rs`, `types.rs`, `read/readers.rs`, `compression.rs`: per-entry
   `ZipReadOptions::zlib_ng` selects the isolated decoder within the upstream
   CRC, size and AES authentication path.

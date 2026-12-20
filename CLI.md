@@ -40,6 +40,8 @@ It works without installing `7z.exe`. Keep the DLL shipped with the executable i
   each file before writing it. Actual output is also capped at the available space measured at start.
   These checks cannot reserve disk space against other processes or filesystem overhead.
   A disk-full error leaves completed files in place and removes incomplete output.
+- With zlib-rs or zlib-ng, a single file of at least 8 MiB can use multiple threads for ZIP compression. The writer joins independent 2 MiB DEFLATE chunks into one standard entry. Resetting the dictionary at chunk boundaries can change the compression ratio. Use `-mmt=off` for single-threaded compression. Store mode (`-mx=0`) and the 7-Zip backend are unchanged.
+- For zlib-rs and zlib-ng, buffers of at least 64 KiB are checked for repeated sequences and uneven byte frequencies. Data unlikely to shrink can use uncompressed blocks inside the standard DEFLATE stream. Parallel chunks are evaluated independently. In sequential mode the check stops after the first buffer sent to the compressor. The heuristic can miss small compression gains.
 - Supports `-mx=0`~`-mx=9`, `-mmt=on|off|<number>`, `-mhe=on|off`, `-v100m`, etc.
 - An empty or whitespace-only @listfile returns exit code 7. Omit file arguments to select everything.
 - Split creation requires a new base name. Existing numbered parts, including isolated .002 files, are preserved. If publication fails, the program rolls back newly installed parts and reports any files it cannot restore.

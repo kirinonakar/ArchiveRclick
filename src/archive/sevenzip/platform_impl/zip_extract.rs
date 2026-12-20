@@ -14,6 +14,8 @@ struct ZipInput {
     starts: Arc<Vec<u64>>,
     length: u64,
     position: u64,
+    cache_start: u64,
+    cache: Vec<u8>,
     cancel: CancellationToken,
 }
 
@@ -45,6 +47,8 @@ impl ZipInput {
             starts: Arc::new(starts),
             length,
             position: 0,
+            cache_start: 0,
+            cache: Vec::new(),
             cancel: cancel.clone(),
         })
     }
@@ -58,6 +62,15 @@ impl Read for ZipInput {
         if bytes.is_empty() || self.position >= self.length {
             return Ok(0);
         }
+        // Central directory records and nearby local headers otherwise require
+        // several synchronous Windows reads per entry. Keep offsets logical so
+        // seeks and volume boundaries need no special invalidation.
+        let offset = self.position.wrapping_sub(self.cache_start);
+        if offset < self.cache.len() as u64 {
+            let amount = (&self.cache[offset as usize..]).read(bytes)?;
+            self.position += amount as u64;
+            return Ok(amount);
+        }
         let index = self
             .starts
             .partition_point(|start| *start <= self.position)
@@ -66,8 +79,19 @@ impl Read for ZipInput {
         let count = bytes
             .len()
             .min((end - self.position).min(usize::MAX as u64) as usize);
-        let amount =
-            self.files[index].seek_read(&mut bytes[..count], self.position - self.starts[index])?;
+        let file = &self.files[index];
+        let local = self.position - self.starts[index];
+        let amount = if count < 4096 {
+            let size = (end - self.position).min(32 * 1024) as usize;
+            self.cache_start = self.position;
+            self.cache.resize(size, 0);
+            let result = file.seek_read(&mut self.cache, local);
+            self.cache.truncate(result.as_ref().copied().unwrap_or(0));
+            result?;
+            self.cache.as_slice().read(bytes)?
+        } else {
+            file.seek_read(&mut bytes[..count], local)?
+        };
         self.position += amount as u64;
         Ok(amount)
     }
@@ -470,11 +494,13 @@ pub(super) fn extract(
         for job in batch {
             check_cancel(cancel)?;
             let target = root.join(&job.relative);
+            // has_type_conflict checks every existing component below the root
+            // for reparse points as it walks the path.
+            ensure_no_reparse_ancestors(&root, &root)?;
             if crate::archive::path_safety::has_type_conflict(&root, &target, job.directory)? {
                 compatibility.skip_entry("file/directory type conflict", &job.relative);
                 continue;
             }
-            ensure_no_reparse_ancestors(&root, &target)?;
             if job.directory {
                 match output::prepare_directory(&root, &target, &mut policy, conflicts)? {
                     output::ConflictAction::Overwrite => {
@@ -505,7 +531,8 @@ pub(super) fn extract(
                     .par_chunks(chunk_size)
                     .map(|chunk| {
                         let mut reader = archive.clone();
-                        let mut buffer = vec![0; STREAM_BUFFER_SIZE];
+                        let largest = chunk.iter().map(|job| job.size).max().unwrap_or(0);
+                        let mut buffer = vec![0; stream_buffer_size(largest)];
                         let result = chunk.iter().try_for_each(|job| {
                             extract_file(
                                 &mut reader,
@@ -570,4 +597,30 @@ pub(super) fn extract(
     snapshot.current_file.clear();
     progress.sink.report(snapshot, true);
     Ok(Some(summary))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cached_reads_handle_seeks_clones_and_volume_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("sample.zip.001");
+        let data: Vec<u8> = (0..90000).map(|i| (i % 251) as u8).collect();
+        fs::write(&first, &data[..40000]).unwrap();
+        fs::write(dir.path().join("sample.zip.002"), &data[40000..]).unwrap();
+        let mut input = ZipInput::open(&first, &CancellationToken::new()).unwrap();
+        let mut buf = [0; 50];
+        input.read_exact(&mut buf).unwrap();
+        let mut other = input.clone();
+        for start in [32750, 39980, 80000, 20, 100, 50] {
+            input.seek(SeekFrom::Start(start)).unwrap();
+            input.read_exact(&mut buf).unwrap();
+            assert_eq!(buf, data[start as usize..start as usize + buf.len()]);
+        }
+        let mut rest = Vec::new();
+        other.read_to_end(&mut rest).unwrap();
+        assert_eq!(rest, data[50..]);
+    }
 }

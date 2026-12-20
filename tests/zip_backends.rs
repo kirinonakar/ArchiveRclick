@@ -545,3 +545,105 @@ fn zone_identifier_propagates_to_all_extracted_files() {
     .unwrap();
     assert!(!ads(&target.join("document.docx")).exists());
 }
+
+#[test]
+fn parallel_single_member_roundtrips_with_native_reader() {
+    let engine = engine();
+    let mut seed = 123_u32;
+    let payload: Vec<u8> = (0..8 * 1024 * 1024 + 17)
+        .map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as u8
+        })
+        .collect();
+    for zip_backend in [ZipBackend::ZlibNg, ZipBackend::ZlibRs] {
+        for split in [false, true] {
+            let work = tempfile::tempdir().unwrap();
+            let source = work.path().join("single.bin");
+            let archive = work.path().join("test.zip");
+            let data = if split {
+                &payload[..]
+            } else {
+                &payload[..payload.len() - 17]
+            };
+            fs::write(&source, data).unwrap();
+            let password = split.then(|| "password".to_owned());
+            let summary = engine
+                .create(
+                    &archive,
+                    &[source],
+                    &CreateOptions {
+                        zip_backend,
+                        threads: ThreadCount::Four,
+                        split_size: split.then_some(1024 * 1024),
+                        password: password.clone(),
+                        ..Default::default()
+                    },
+                    &quiet,
+                    &CancellationToken::new(),
+                )
+                .unwrap();
+            assert_eq!(summary.entries_processed, 1);
+            assert_eq!(summary.bytes_processed, data.len() as u64);
+            let first = if split {
+                work.path().join("test.zip.001")
+            } else {
+                archive
+            };
+            let out = work.path().join("out");
+            let summary = extract(
+                &engine,
+                &first,
+                &out,
+                &ExtractOptions {
+                    zip_backend: ZipBackend::SevenZip,
+                    password,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(summary.entries_processed, 1);
+            assert!(fs::read(out.join("single.bin")).unwrap() == data);
+        }
+    }
+}
+
+#[test]
+fn stored_deflate_blocks_can_precede_and_follow_compressed_data() {
+    use zip::write::{DeflateChunk, SimpleFileOptions};
+    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    writer
+        .start_file(
+            "mixed",
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated),
+        )
+        .unwrap();
+    let mut expected = Vec::new();
+    for len in [65534, 65535, 65536, 131070] {
+        let data = vec![len as u8; len];
+        writer
+            .write_deflate_chunk(DeflateChunk::stored(&data))
+            .unwrap();
+        expected.extend_from_slice(&data);
+        let text = b"compressible".repeat(2000);
+        writer
+            .write_deflate_chunk(DeflateChunk::compress(&text, 5, false).unwrap())
+            .unwrap();
+        expected.extend_from_slice(&text);
+    }
+    writer
+        .write_deflate_chunk(DeflateChunk::stored(b"end"))
+        .unwrap();
+    writer.write_all(b"tail").unwrap();
+    expected.extend_from_slice(b"endtail");
+    let mut archive = zip::ZipArchive::new(writer.finish().unwrap()).unwrap();
+    let mut actual = Vec::new();
+    archive
+        .by_index(0)
+        .unwrap()
+        .read_to_end(&mut actual)
+        .unwrap();
+    assert!(actual == expected);
+}

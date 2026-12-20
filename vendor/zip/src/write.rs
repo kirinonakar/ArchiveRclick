@@ -303,6 +303,82 @@ struct ZipWriterStats {
     bytes_written: u64,
 }
 
+/// An independent, byte-aligned sequence of non-final raw DEFLATE blocks.
+#[cfg(feature = "deflate-flate2")]
+pub struct DeflateChunk {
+    data: Vec<u8>,
+    crc: Hasher,
+    len: u64,
+}
+
+#[cfg(feature = "deflate-flate2")]
+impl DeflateChunk {
+    /// Compress on a worker. Sync flush aligns the next block without ending the
+    /// stream. The entry's own encoder supplies the only BFINAL at finish_file.
+    pub fn compress(input: &[u8], level: u32, zlib_ng: bool) -> io::Result<Self> {
+        if !(1..=9).contains(&level) {
+            return Err(io::Error::other("Invalid DEFLATE level"));
+        }
+        let mut data = Vec::with_capacity(input.len() / 4);
+        let mut codec = PooledDeflater::new(&mut data, level, zlib_ng);
+        codec.write_all(input)?;
+        codec.flush()?;
+        drop(codec);
+        Ok(Self::from_blocks(input, data))
+    }
+
+    /// Emit byte-aligned, non-final DEFLATE stored blocks. The enclosing
+    /// member still uses method 8, so compressed chunks may follow directly.
+    pub fn stored(input: &[u8]) -> Self {
+        const MAX: usize = u16::MAX as usize;
+        let mut data = Vec::with_capacity(input.len() + 5 * input.len().div_ceil(MAX));
+        for block in input.chunks(MAX) {
+            let len = block.len() as u16;
+            data.push(0); // BFINAL=0, BTYPE=00, zero padding
+            data.extend_from_slice(&len.to_le_bytes());
+            data.extend_from_slice(&(!len).to_le_bytes());
+            data.extend_from_slice(block);
+        }
+        Self::from_blocks(input, data)
+    }
+
+    fn from_blocks(input: &[u8], data: Vec<u8>) -> Self {
+        let mut crc = Hasher::new();
+        crc.update(input);
+        Self {
+            data,
+            crc,
+            len: input.len() as u64,
+        }
+    }
+}
+
+#[cfg(feature = "deflate-flate2")]
+impl<W: Write + Seek> ZipWriter<W> {
+    /// Append in source order, before any ordinary writes to this member.
+    /// Keep encryption, size accounting and finalization on the writer thread.
+    pub fn write_deflate_chunk(&mut self, chunk: DeflateChunk) -> io::Result<()> {
+        let GenericZipWriter::Deflater(codec) = &mut self.inner else {
+            return Err(io::Error::other("Expected a DEFLATE entry"));
+        };
+        let size = self
+            .stats
+            .bytes_written
+            .checked_add(chunk.len)
+            .ok_or_else(|| io::Error::other("ZIP size overflow"))?;
+        if !self.writing_to_file
+            || (size >= ZIP64_BYTES_THR
+                && !self.files.last().is_some_and(|(_, file)| file.large_file))
+        {
+            return Err(io::Error::other("Missing ZIP entry or ZIP64 option"));
+        }
+        codec.append_chunk(&chunk.data)?;
+        self.stats.hasher.combine(&chunk.crc);
+        self.stats.bytes_written = size;
+        Ok(())
+    }
+}
+
 impl<W: Write + Seek> Write for ZipWriter<W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         if !self.writing_to_file {

@@ -2,7 +2,10 @@
 use super::*;
 use crate::archive::ZipBackend;
 use std::io::{self, BufWriter};
-use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
+use zip::{
+    CompressionMethod, ZipArchive, ZipWriter,
+    write::{DeflateChunk, SimpleFileOptions},
+};
 
 // At most 256 MiB of compressed staging data, plus codec and I/O buffers.
 // Large entries spill to disk; a single worker writes directly to the output.
@@ -141,6 +144,122 @@ fn zip_error(error: zip::result::ZipError) -> ArchiveError {
     ArchiveError::Worker(format!("ZIP creation failed: {error}"))
 }
 
+const CHUNK_BYTES: usize = 2 * 1024 * 1024;
+const PARALLEL_MIN: u64 = 8 * 1024 * 1024;
+
+// Uniform byte frequencies alone also describe repeated random dictionaries.
+// Check for repeated four-byte sequences at every alignment as well. Reject
+// the shortcut as soon as any 64 KiB region looks compressible.
+fn likely_incompressible(input: &[u8]) -> bool {
+    const REGION: usize = 64 * 1024;
+    if input.len() < REGION {
+        return false;
+    }
+    let mut seen = [0u32; 16384];
+    for region in input.chunks(REGION) {
+        let mut counts = [0u32; 256];
+        let mut repeats = 0;
+        for window in region.windows(4) {
+            let word = u32::from_le_bytes(window.try_into().unwrap());
+            let index = (word.wrapping_mul(0x9e37_79b1) >> 18) as usize;
+            if seen[index] == word {
+                repeats += 1;
+                if repeats >= 32 {
+                    return false;
+                }
+            }
+            seen[index] = word;
+            counts[window[0] as usize] += 1;
+        }
+        // Pearson chi-square for 256 equal-probability symbols, calculated
+        // without floating point. Random bytes typically score around 255.
+        let n = region.len().saturating_sub(3) as u64;
+        let squares: u64 = counts.iter().map(|&v| u64::from(v).pow(2)).sum();
+        // Compressed streams can still have moderate symbol bias. Allow
+        // that only on full regions, where repeated strings were checked.
+        let threshold = if region.len() == REGION { 2048 } else { 460 };
+        if 256 * squares > n * (n + threshold) {
+            return false;
+        }
+    }
+    true
+}
+
+fn write_parallel<W: Write + Seek>(
+    writer: &mut ZipWriter<W>,
+    input: &File,
+    item: &SourceItem,
+    options: &CreateOptions,
+    progress: &Progress<'_>,
+    cancel: &CancellationToken,
+    workers: usize,
+) -> ArchiveResult<()> {
+    use std::os::windows::fs::FileExt;
+    let chunks = usize::try_from(item.size.div_ceil(CHUNK_BYTES as u64))
+        .map_err(|_| ArchiveError::LimitExceeded("too many ZIP chunks".into()))?;
+    let mut current = 0;
+    // Read through the original no-follow handle. There is at most one live
+    // input/result pair per slot, regardless of the size of the source file.
+    ordered_pipeline(
+        chunks,
+        workers,
+        |index| {
+            check_cancel(cancel)?;
+            let offset = index as u64 * CHUNK_BYTES as u64;
+            let len = (item.size - offset).min(CHUNK_BYTES as u64) as usize;
+            let mut block = vec![0; len];
+            let mut pos = 0;
+            while pos < len {
+                check_cancel(cancel)?;
+                let n = input
+                    .seek_read(&mut block[pos..], offset + pos as u64)
+                    .map_err(|e| ArchiveError::io(&item.source, e))?;
+                if n == 0 {
+                    return Err(ArchiveError::io(
+                        &item.source,
+                        io::ErrorKind::UnexpectedEof.into(),
+                    ));
+                }
+                pos += n;
+            }
+            check_cancel(cancel)?;
+            let chunk = if likely_incompressible(&block) {
+                DeflateChunk::stored(&block)
+            } else {
+                DeflateChunk::compress(
+                    &block,
+                    options.compression_level.into(),
+                    options.zip_backend == ZipBackend::ZlibNg,
+                )
+                .map_err(|e| ArchiveError::io(&item.source, e))?
+            };
+            Ok((chunk, len as u64))
+        },
+        |(chunk, len)| {
+            check_cancel(cancel)?;
+            writer
+                .write_deflate_chunk(chunk)
+                .map_err(|e| ArchiveError::io(&item.source, e))?;
+            current += len;
+            progress.advance(item, current, len, false);
+            Ok(())
+        },
+    )?;
+    if input
+        .metadata()
+        .map_err(|e| ArchiveError::io(&item.source, e))?
+        .len()
+        != item.size
+    {
+        return Err(ArchiveError::InvalidInput(format!(
+            "Source size changed: {}",
+            item.source.display()
+        )));
+    }
+    progress.advance(item, current, 0, true);
+    Ok(())
+}
+
 fn write_item<W: Write + Seek>(
     writer: &mut ZipWriter<W>,
     item: &SourceItem,
@@ -148,6 +267,7 @@ fn write_item<W: Write + Seek>(
     progress: &Progress<'_>,
     cancel: &CancellationToken,
     buffer: &mut [u8],
+    chunk_workers: usize,
 ) -> ArchiveResult<()> {
     check_cancel(cancel)?;
     let mut entry_options = SimpleFileOptions::default()
@@ -204,6 +324,20 @@ fn write_item<W: Write + Seek>(
     .map_err(zip_error)?;
     let mut current = 0;
     progress.advance(item, current, 0, false);
+    if chunk_workers > 1 && item.size >= PARALLEL_MIN && options.compression_level != 0 {
+        return write_parallel(
+            writer,
+            &input,
+            item,
+            options,
+            progress,
+            cancel,
+            chunk_workers,
+        );
+    }
+    // In the file-level pipeline, stored blocks can precede the continuous
+    // codec stream. Once that stream starts, leave its dictionary intact.
+    let mut probe = options.compression_level != 0;
     loop {
         check_cancel(cancel)?;
         let count = input
@@ -212,9 +346,14 @@ fn write_item<W: Write + Seek>(
         if count == 0 {
             break;
         }
-        writer
-            .write_all(&buffer[..count])
-            .map_err(|error| ArchiveError::io(&item.source, error))?;
+        let bytes = &buffer[..count];
+        probe = probe && likely_incompressible(bytes);
+        if probe {
+            writer.write_deflate_chunk(DeflateChunk::stored(bytes))
+        } else {
+            writer.write_all(bytes)
+        }
+        .map_err(|error| ArchiveError::io(&item.source, error))?;
         current += count as u64;
         progress.advance(item, current, count as u64, false);
     }
@@ -295,12 +434,12 @@ pub(super) fn create(
         sink: ThrottledProgress::new(sink, PROGRESS_INTERVAL),
         snapshot: Mutex::new(snapshot),
     };
+    let thread_budget =
+        (options.threads.sevenzip_threads().unwrap_or(1) as usize).clamp(1, MAX_WORKERS);
     let workers = if total < 256 * 1024 {
         1
     } else {
-        (options.threads.sevenzip_threads().unwrap_or(1) as usize)
-            .clamp(1, MAX_WORKERS)
-            .min(items.len().max(1))
+        thread_budget.min(items.len().max(1))
     };
     // Amortize ZIP metadata, task scheduling, and merge costs across groups.
     // Bound both input bytes and entry count so tiny-file workloads remain balanced.
@@ -326,7 +465,15 @@ pub(super) fn create(
         if workers == 1 {
             let mut buffer = vec![0; STREAM_BUFFER_SIZE];
             for item in &items {
-                write_item(&mut writer, item, options, &progress, cancel, &mut buffer)?;
+                write_item(
+                    &mut writer,
+                    item,
+                    options,
+                    &progress,
+                    cancel,
+                    &mut buffer,
+                    thread_budget,
+                )?;
             }
         } else {
             ordered_pipeline(
@@ -340,7 +487,7 @@ pub(super) fn create(
                     let max_size = group.iter().map(|item| item.size).max().unwrap_or(0);
                     let mut buffer = vec![0; stream_buffer_size(max_size)];
                     for item in group {
-                        write_item(&mut entry, item, options, &progress, cancel, &mut buffer)?;
+                        write_item(&mut entry, item, options, &progress, cancel, &mut buffer, 1)?;
                     }
                     entry.finish().map_err(zip_error)
                 },
@@ -395,6 +542,25 @@ mod tests {
         mpsc,
     };
     use std::time::Duration;
+
+    #[test]
+    fn probe_distinguishes_uniform_bytes_from_repeated_dictionaries() {
+        let mut seed = 123u32;
+        let mut block: Vec<u8> = (0..CHUNK_BYTES)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                seed as u8
+            })
+            .collect();
+        assert!(!likely_incompressible(&block[..4096]));
+        assert!(likely_incompressible(&block));
+        assert!(!likely_incompressible(&block[..17003].repeat(8)));
+        block[CHUNK_BYTES - 8192..].fill(0);
+        assert!(!likely_incompressible(&block));
+        assert!(!likely_incompressible(&vec![b'a'; CHUNK_BYTES]));
+    }
 
     #[test]
     fn pipeline_refills_before_slow_group_finishes_and_bounds_spools() {

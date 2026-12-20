@@ -66,3 +66,36 @@ excludes one warm-up, alternates executable order, and saves raw measurements an
 medians. Timings measure the engine call with warm OS caches; they do not measure
 GUI startup, cold storage, or split-volume creation. Fixtures live in a private
 temporary directory and are removed after the run.
+
+## Windows CLI comparison
+
+Build with `cargo build --release --locked --bin archive-rclick-cli`. Install
+7-Zip and Bandizip under Program Files and KingZip under LocalAppData.
+
+```powershell
+python perf/compare_tools.py --runs 3
+python perf/compare_tools.py --case single --case random --case large --case mixed --runs 3
+python perf/compare_tools.py --case random --case gzip --case hybrid --case mixed --case single --runs 3
+python perf/compare_tools.py --case selective --runs 7
+python perf/compare_tools.py --local-only --zlib-ng --case mixed --case single --runs 5
+```
+
+Use `--baseline path/to/archive-rclick-cli.exe` to include a previous release
+build with its DLLs alongside it. The default cases cover 600 small text files,
+64 MiB of mixed SQL and deterministic random bytes in 16 files (ZIP and 7z),
+and one 64 MiB SQL file (ZIP). The optional large and random cases use one 256 MiB SQL file and one 64 MiB
+seeded random file respectively. The gzip case compresses 64 MiB of seeded
+hexadecimal text with gzip before benchmarking. The hybrid case alternates
+2 MiB random and SQL regions in a single 64 MiB file. The optional selective case extracts one file
+from 20,000 stored ZIP entries. Repeat `--case` to combine cases.
+
+The benchmark rotates tool order and reports medians after one warm-up.
+It times process startup and I/O with warm OS caches and no forced flush.
+Each tool uses level 5 and automatic threading. ArchiveRclick uses zlib-rs
+for ZIP. Use `--zlib-ng` to also time its alternative ZIP codec.
+Codecs and compression ratios can vary at the same nominal level.
+Every full extraction reads a common 7-Zip archive for that case. Outside the
+timed section, file paths and SHA-256 digests are compared with the originals
+for both extracted files and newly created archives (Python zipfile or 7-Zip).
+Raw milliseconds and archive bytes go to `perf/results/tools-*.json`.
+Iteration zero is the warm-up.

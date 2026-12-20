@@ -72,6 +72,7 @@ pub(super) struct PooledDeflater<W: Write> {
     inner: Option<W>,
     state: Option<State>,
     slot: usize,
+    streaming: bool,
 }
 
 impl<W: Write> PooledDeflater<W> {
@@ -110,7 +111,17 @@ impl<W: Write> PooledDeflater<W> {
             inner: Some(inner),
             state: Some(state),
             slot,
+            streaming: false,
         }
+    }
+
+    pub(super) fn append_chunk(&mut self, bytes: &[u8]) -> io::Result<()> {
+        if self.streaming {
+            return Err(io::Error::other(
+                "Cannot append a chunk after streaming data",
+            ));
+        }
+        self.get_mut().write_all(bytes)
     }
 
     pub(super) fn get_ref(&self) -> &W {
@@ -142,6 +153,7 @@ impl<W: Write> PooledDeflater<W> {
 impl<W: Write> Write for PooledDeflater<W> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         let state = self.state.as_mut().expect("live codec");
+        self.streaming = true;
         let mut position = 0;
         while position < bytes.len() {
             let (consumed, written, _) =
