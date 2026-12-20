@@ -6,8 +6,10 @@ use archive_rclick_core::{
 use std::{
     fs,
     io::{Cursor, Read, Write},
+    os::windows::fs::MetadataExt,
     path::{Path, PathBuf},
 };
+use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_TEMPORARY;
 
 fn engine() -> CompositeEngine {
     let runtime = Path::new(env!("CARGO_MANIFEST_DIR")).join("runtime/x64");
@@ -93,6 +95,11 @@ fn selected_backends_decode_native_and_flate_archives_including_split_aes() {
                 } else {
                     path
                 };
+                assert_eq!(
+                    fs::metadata(&path).unwrap().file_attributes() & FILE_ATTRIBUTE_TEMPORARY.0,
+                    0,
+                    "{writer:?} left Temporary on {path:?}"
+                );
                 let target = work.path().join("out");
                 let summary = extract(
                     &engine,

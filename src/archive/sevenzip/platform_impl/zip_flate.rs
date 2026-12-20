@@ -2,7 +2,6 @@
 use super::*;
 use crate::archive::ZipBackend;
 use std::io::{self, BufWriter};
-use tempfile::NamedTempFile;
 use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 
 // At most 256 MiB of compressed staging data, plus codec and I/O buffers.
@@ -76,7 +75,7 @@ fn ordered_pipeline<T: Send>(
 }
 
 enum Output {
-    Single(NamedTempFile),
+    Single(File),
     Split(VolumeOutput),
 }
 
@@ -279,11 +278,14 @@ pub(super) fn create(
         .prefix(".archive-rclick-zip-")
         .tempdir_in(&parent)
         .map_err(|e| ArchiveError::io(&parent, e))?;
+    let staged = work.path().join("output.zip");
     let mut output = match options.split_size {
-        Some(size) => Output::Split(VolumeOutput::new(work.path().join("output.zip"), size)),
-        None => Output::Single(
-            NamedTempFile::new_in(work.path()).map_err(|e| ArchiveError::io(&parent, e))?,
-        ),
+        Some(size) => Output::Split(VolumeOutput::new(staged.clone(), size)),
+        // The rename preserves Windows attributes, including NamedTempFile's
+        // TEMPORARY flag. The work directory already handles cleanup on error.
+        None => {
+            Output::Single(File::create_new(&staged).map_err(|e| ArchiveError::io(&staged, e))?)
+        }
     };
     let mut snapshot = ProgressSnapshot::new(ProgressPhase::Compressing);
     snapshot.total_bytes = Some(total);
@@ -360,8 +362,8 @@ pub(super) fn create(
     ensure_no_reparse_ancestors(&parent, &target)?;
     match output {
         Output::Single(file) => {
-            let temp = file.into_temp_path();
-            super::file_ops::install_temporary(&parent, &temp, &target)?;
+            drop(file);
+            super::file_ops::install_temporary(&parent, &staged, &target)?;
         }
         Output::Split(mut volumes) => {
             volumes.close_files();
