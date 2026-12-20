@@ -135,6 +135,36 @@ try {
         Assert-Content "collision-overwrite-$type\same.txt" 'right'
     }
     Write-Host 'PASS flattened duplicate filename conflict handling (zip/7z/tar)'
+    # Exercise ordered output and late CRC errors past the overlap threshold.
+    $payload = [byte[]]::new(8MB + 137)
+    [Random]::new(18).NextBytes($payload)
+    $sourcePath = Join-Path $scratch 'stream.bin'
+    [IO.File]::WriteAllBytes($sourcePath, $payload)
+    Invoke-Cli @('a', 'stream.zip', 'stream.bin', '-mx=5', '-zip-backend=zlib-rs') | Out-Null
+    $raw = [IO.File]::ReadAllBytes((Join-Path $scratch 'stream.zip'))
+    # This fixture has one entry and no archive comment or ZIP64 fields.
+    $central = [BitConverter]::ToUInt32($raw, $raw.Length - 6)
+    if ([BitConverter]::ToUInt32($raw, $central) -ne 0x02014b50 -or
+        [BitConverter]::ToUInt16($raw, $central + 10) -ne 8) { throw 'Expected DEFLATE central header' }
+    $raw[$central + 16] = $raw[$central + 16] -bxor 1
+    [IO.File]::WriteAllBytes((Join-Path $scratch 'bad-crc.zip'), $raw)
+    foreach ($backend in @('zlib-rs', 'zlib-ng')) {
+        $destination = Join-Path $scratch "stream-$backend"
+        $target = Join-Path $destination 'stream.bin'
+        $options = @("-zip-backend=$backend", "-o$destination", '-mmt=2', '-y')
+        Invoke-Cli (@('x', 'bad-crc.zip') + $options) -ExpectedExit 2 | Out-Null
+        if (Test-Path -LiteralPath $target) { throw 'CRC failure left partial output' }
+        [IO.File]::WriteAllText($target, 'keep')
+        Invoke-Cli (@('x', 'bad-crc.zip') + $options) -ExpectedExit 2 | Out-Null
+        Assert-Content "stream-$backend\stream.bin" 'keep'
+        if (@(Get-ChildItem -LiteralPath $destination -Force).Count -ne 1) { throw 'CRC failure left staging files' }
+        Invoke-Cli (@('x', 'stream.zip') + $options) | Out-Null
+        if ((Get-FileHash -LiteralPath $target).Hash -ne (Get-FileHash -LiteralPath $sourcePath).Hash) {
+            throw 'Large DEFLATE stream mismatch'
+        }
+    }
+    Write-Host 'PASS large DEFLATE roundtrip and CRC failure cleanup'
+
     $unsafeZip = [IO.Compression.ZipFile]::Open((Join-Path $scratch 'unsafe.zip'), [IO.Compression.ZipArchiveMode]::Create)
     try {
         $null = $unsafeZip.CreateEntry('valid.txt')

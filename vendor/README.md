@@ -36,6 +36,8 @@ Additional ZIP changes:
   CRC, size and AES authentication path.
 - `read/zipfile.rs`: `has_unicode_name` preserves legacy-codepage decisions.
   The app uses upstream `by_index_data` for metadata-only access.
+- `read/readers.rs` uses a 256 KiB compressed input buffer for DEFLATE
+  members of at least 8 MiB. Small members keep the default buffer.
 - `read/zip_archive.rs` adds `with_config_filtered` to retain only candidate
   ZIP entries during a selective read. The original header parser and limits
   still apply to the entire central directory. Filtered archives expose

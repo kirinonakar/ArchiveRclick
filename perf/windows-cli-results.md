@@ -1,5 +1,26 @@
 # ArchiveRclick CLI comparison on Windows
 
+## Bulk extraction and single DEFLATE streams
+
+Intel Core i5-13600K, ArchiveRclick 1.3.6 with zlib-rs, 7-Zip 26.06, Bandizip 7.47 Beta and KingZip 1.9.6. Baseline includes the selection changes from the preceding run. Medians in milliseconds include CLI launch and file I/O. Each case uses one shared input, a fresh output folder, rotating tool order and one excluded warm-up. Paths and SHA-256 hashes were checked outside the timed interval. OS caches were warm.
+
+Python created the two sets of DEFLATE-compressed 2 KiB log files. The flat ZIP holds 2,000 files and the nested ZIP holds 5,000 across 50 subfolders. The selection case extracts 100 tiny stored entries from 20,000. The 64 MiB and 256 MiB SQL archives were built with 7-Zip level 5 and checked for one DEFLATE file each.
+
+| Input | Runs | Baseline | ArchiveRclick | 7-Zip | Bandizip | KingZip |
+|---|---:|---:|---:|---:|---:|---:|
+| 64 MiB SQL | 5 | 72.60 | 53.08 | 128.55 | 139.93 | 55.06 |
+| 256 MiB SQL | 5 | 259.26 | 173.16 | 489.52 | 393.42 | 174.20 |
+| 100 of 20,000 | 5 | 76.86 | 36.86 | 95.37 | 321.98 | 240.04 |
+| 2,000 files, flat | 3 | 758.60 | 502.16 | 1135.44 | 894.61 | 538.22 |
+| 5,000 files, nested | 3 | 1904.44 | 1574.36 | 3245.65 | 2313.20 | 1390.80 |
+
+To repeat these tests with a saved baseline CLI and its adjacent runtime DLLs, use the following commands.
+
+```powershell
+python perf/compare_tools.py --baseline path/to/archive-rclick-cli.exe --extract-only --case single --case large --case select-many --runs 5
+python perf/compare_tools.py --baseline path/to/archive-rclick-cli.exe --extract-only --case bulk-flat --case bulk --runs 3
+```
+
 ## ZIP extraction with selection during indexing
 
 Intel Core i5-13600K, ArchiveRclick 1.3.6 with zlib-rs, 7-Zip 26.06, Bandizip 7.47 Beta and KingZip 1.9.6. The baseline is the CLI built before the selection changes (7f948a0). Median milliseconds include process launch and file I/O. Each case rotates tool order, excludes one warm-up and verifies the extracted paths and SHA-256 hashes. Each tool reads the same archive. These CLI measurements include savings from eliminating the preliminary CLI listing. The GUI already has a listing, so its gain needs separate measurement.

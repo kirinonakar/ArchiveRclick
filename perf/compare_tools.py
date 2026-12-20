@@ -15,8 +15,9 @@ import zipfile
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--baseline", type=Path)
 parser.add_argument("--runs", type=int, default=3)
-parser.add_argument("--case", action="append", choices=["small", "mixed", "single", "7z", "selective", "large", "random", "gzip", "hybrid", "select100k", "select-many", "select-nested", "select-deflate", "tiny"])
+parser.add_argument("--case", action="append", choices=["small", "mixed", "single", "7z", "selective", "large", "random", "gzip", "hybrid", "select100k", "select-many", "select-nested", "select-deflate", "tiny", "bulk", "bulk-flat"])
 parser.add_argument("--zlib-ng", action="store_true", help="include ArchiveRclick zlib-ng on ZIP cases")
+parser.add_argument("--extract-only", action="store_true", help="only extract and verify the common input")
 parser.add_argument("--local-only", action="store_true")
 args = parser.parse_args()
 if args.runs < 1:
@@ -109,24 +110,33 @@ def selective(root, case):
     total = 100000 if case in ("select100k", "select-nested", "select-deflate") else 20000
     if case == "tiny":
         total = 600
+    bulk = case in ("bulk", "bulk-flat")
+    if bulk:
+        total = 5000 if case == "bulk" else 2000
     selected = 100 if case == "select-many" else 1
     expected = {}
     members = []
-    method = zipfile.ZIP_DEFLATED if case == "select-deflate" else zipfile.ZIP_STORED
+    method = zipfile.ZIP_DEFLATED if bulk or case == "select-deflate" else zipfile.ZIP_STORED
     with zipfile.ZipFile(archive, "w", compression=method) as z:
         for i in range(total):
             name = f"entry{i}.txt"
             if case == "select-nested":
                 name = f"project/section{i // 1000}/{name}"
+            if case == "bulk":
+                name = f"project/section{i // 100}/{name}"
             data = str(i).encode()
-            if case == "select-deflate":
+            if bulk or case == "select-deflate":
                 data = (f"row {i:06d}: log entry for test\n".encode() * 80)[:2048]
             z.writestr(name, data)
-            if case == "tiny" or i >= total - selected:
+            if bulk or case == "tiny" or i >= total - selected:
                 expected[name] = hashlib.sha256(data).hexdigest()
-                if case != "tiny":
+                if not bulk and case != "tiny":
                     members.append(name.replace("/", os.sep))
-    order = list(tools)
+    extract_runs(root, case, archive, expected, members)
+
+
+def extract_runs(root, case, archive, expected, members=None):
+    order = [name for name in tools if archive.suffix == ".zip" or name != "ArchiveRclick-ng"]
     for iteration in range(args.runs + 1):
         for name in order:
             with tempfile.TemporaryDirectory(dir=root) as work:
@@ -134,9 +144,10 @@ def selective(root, case):
                 if hashes(Path(work) / "out") != expected:
                     raise ValueError((name, "selection verification failed"))
                 rows.append(dict(case=case, tool=name, iteration=iteration, extract_ms=ms))
+                print(case, name, iteration, ms, flush=True)
                 report.write_text(json.dumps(rows, indent=2))
         order = order[1:] + order[:1]
-    for name in tools:
+    for name in order:
         samples = [r["extract_ms"] for r in rows if r["case"] == case
                    and r["tool"] == name and r["iteration"]]
         print("median", case, name, statistics.median(samples), flush=True)
@@ -145,7 +156,7 @@ def selective(root, case):
 for case in args.case or ["small", "mixed", "single", "7z"]:
     with tempfile.TemporaryDirectory(dir=results) as tmp:
         root = Path(tmp).resolve()
-        if case in ("selective", "select100k", "select-many", "select-nested", "select-deflate", "tiny"):
+        if case in ("selective", "select100k", "select-many", "select-nested", "select-deflate", "tiny", "bulk", "bulk-flat"):
             selective(root, case)
             continue
         fixture(root / "data", case)
@@ -154,6 +165,14 @@ for case in args.case or ["small", "mixed", "single", "7z"]:
         common = root / f"common.{ext}"
         subprocess.run([seven, "a", "-mx=5", common, "data"], cwd=root,
                        check=True, stdout=subprocess.DEVNULL)
+        if args.extract_only:
+            if case in ("single", "large"):
+                with zipfile.ZipFile(common) as z:
+                    files = [m for m in z.infolist() if not m.is_dir()]
+                    if len(files) != 1 or files[0].compress_type != zipfile.ZIP_DEFLATED:
+                        raise ValueError("expected a single DEFLATE member")
+            extract_runs(root, case, common, expected)
+            continue
         order = [name for name in tools if ext == "zip" or name != "ArchiveRclick-ng"]
         for iteration in range(args.runs + 1):
             for name in order:

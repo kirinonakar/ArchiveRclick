@@ -74,6 +74,8 @@ Build with `cargo build --release --locked --bin archive-rclick-cli`. Install
 
 ```powershell
 python perf/compare_tools.py --runs 3
+python perf/compare_tools.py --extract-only --case single --case large --case select-many --runs 5
+python perf/compare_tools.py --extract-only --case bulk-flat --case bulk --runs 3
 python perf/compare_tools.py --case single --case random --case large --case mixed --runs 3
 python perf/compare_tools.py --case random --case gzip --case hybrid --case mixed --case single --runs 3
 python perf/compare_tools.py --case selective --case select100k --case select-nested --case select-many --runs 5
@@ -88,6 +90,12 @@ and one 64 MiB SQL file (ZIP). The optional large and random cases use one 256 M
 seeded random file respectively. The gzip case compresses 64 MiB of seeded
 hexadecimal text with gzip before benchmarking. The hybrid case alternates
 2 MiB random and SQL regions in a single 64 MiB file.
+For full extraction timings, `--extract-only` skips timed creation. The single
+and large inputs are checked to contain exactly one DEFLATE file. The
+extraction-only bulk-flat and bulk cases contain 2,000 files in one directory
+and 5,000 files across 50 subdirectories respectively. Each file is a 2 KiB
+DEFLATE-compressed log. The expected digest is computed from the source bytes.
+
 The selection cases use stored ZIP entries with short numeric payloads to
 isolate metadata and file creation costs. The selective case extracts the
 last of 20,000 entries. select100k and select-nested extract the last of
@@ -101,7 +109,7 @@ Each tool uses level 5 and automatic threading. ArchiveRclick uses zlib-rs
 for ZIP. Use `--zlib-ng` to also time its alternative ZIP codec.
 Codecs and compression ratios can vary at the same nominal level.
 All tools read the same input archive for each extraction case. Python
-creates the stored fixtures and 7-Zip creates the other inputs. Outside the
+creates the selection, tiny and bulk fixtures. 7-Zip creates the other inputs. Outside the
 timed section, file paths and SHA-256 digests are compared with the originals
 for both extracted files and newly created archives (Python zipfile or 7-Zip).
 Raw milliseconds and archive bytes go to `perf/results/tools-*.json`.

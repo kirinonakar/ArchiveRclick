@@ -360,7 +360,15 @@ pub(crate) fn make_reader<R: Read + ?Sized>(
     let reader = Box::new(
         Crc32Reader::new(
             LazyDecompressor::new(
-                io::BufReader::new(reader),
+                // Inflate can return after each compressed input refill. Larger
+                // refills reduce read/write calls for big DEFLATE members.
+                if compression_method == CompressionMethod::Deflated
+                    && uncompressed_size >= 8 * 1024 * 1024
+                {
+                    io::BufReader::with_capacity(256 * 1024, reader)
+                } else {
+                    io::BufReader::new(reader)
+                },
                 InstantiationParameters {
                     compression_method,
                     zlib_ng,

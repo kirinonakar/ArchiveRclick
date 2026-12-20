@@ -136,6 +136,24 @@ pub(crate) fn has_type_conflict(
     target: &Path,
     directory: bool,
 ) -> ArchiveResult<bool> {
+    Ok(matches!(
+        inspect_output_path(root, target, directory)?,
+        OutputPath::Conflict
+    ))
+}
+
+pub(crate) enum OutputPath {
+    Missing,
+    Existing,
+    Conflict,
+}
+
+/// Distinguish a missing target during the same no-follow component walk.
+pub(crate) fn inspect_output_path(
+    root: &Path,
+    target: &Path,
+    directory: bool,
+) -> ArchiveResult<OutputPath> {
     let relative = target
         .strip_prefix(root)
         .map_err(|_| ArchiveError::UnsafeEntryPath(target.display().to_string()))?;
@@ -149,15 +167,19 @@ pub(crate) fn has_type_conflict(
                 }
                 let want_directory = current != target || directory;
                 if metadata.is_dir() != want_directory {
-                    return Ok(true);
+                    return Ok(OutputPath::Conflict);
                 }
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(error) if error.kind() == std::io::ErrorKind::NotADirectory => return Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(OutputPath::Missing);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotADirectory => {
+                return Ok(OutputPath::Conflict);
+            }
             Err(error) => return Err(ArchiveError::io(&current, error)),
         }
     }
-    Ok(false)
+    Ok(OutputPath::Existing)
 }
 
 #[cfg(windows)]

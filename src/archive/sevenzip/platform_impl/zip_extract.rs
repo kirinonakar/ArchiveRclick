@@ -1,5 +1,6 @@
 //! Selected flate2 ZIP decoding, with shared metadata and bounded parallel I/O.
 use super::*;
+use crate::archive::path_safety::{OutputPath, inspect_output_path};
 use crate::archive::{ExtractSelection, ZipBackend, libarchive::output};
 use rayon::prelude::*;
 use std::{io, os::windows::fs::FileExt};
@@ -228,6 +229,7 @@ struct Job {
     relative: PathBuf,
     size: u64,
     directory: bool,
+    deflated: bool,
     modified: Option<SystemTime>,
 }
 
@@ -286,10 +288,63 @@ impl ExtractProgress<'_> {
     }
 }
 
+// A DEFLATE stream must decode in order. While the decoder fills one half
+// of the existing buffer, the writer drains the other half in FIFO order.
+// Joining before return keeps cleanup, CRC failure and cancellation atomic
+// with respect to writes from this worker.
+fn write_overlapped(
+    buffer: &mut [u8],
+    mut fill: impl FnMut(&mut [u8]) -> ArchiveResult<usize>,
+    mut write: impl FnMut(&[u8]) -> ArchiveResult<()> + Send,
+) -> ArchiveResult<()> {
+    use std::sync::mpsc::sync_channel;
+    std::thread::scope(|scope| {
+        let (free, ready) = sync_channel(2);
+        let (send, pending) = sync_channel::<(&mut [u8], usize)>(1);
+        let (a, b) = buffer.split_at_mut(buffer.len() / 2);
+        free.send(a).unwrap();
+        free.send(b).unwrap();
+        let writer = std::thread::Builder::new()
+            .name("zip-output".into())
+            .spawn_scoped(scope, move || -> ArchiveResult<()> {
+                for (block, n) in pending {
+                    write(&block[..n])?;
+                    if free.send(block).is_err() {
+                        break;
+                    }
+                }
+                Ok(())
+            })
+            .map_err(|e| ArchiveError::Worker(e.to_string()))?;
+        let result = loop {
+            let Ok(block) = ready.recv() else {
+                break Ok(());
+            };
+            match fill(block) {
+                Ok(0) => break Ok(()),
+                Ok(n) => {
+                    if send.send((block, n)).is_err() {
+                        break Ok(());
+                    }
+                }
+                Err(e) => break Err(e),
+            }
+        };
+        drop(send);
+        writer
+            .join()
+            .map_err(|_| ArchiveError::Worker("ZIP writer panicked".into()))??;
+        result
+    })
+}
+
 fn extract_file(
     archive: &mut ZipArchive<ZipInput>,
     root: &Path,
+    verified_root: &output::ExtractionRoot,
     job: &Job,
+    replace: bool,
+    overlap: bool,
     options: &ExtractOptions,
     progress: &ExtractProgress<'_>,
     cancel: &CancellationToken,
@@ -320,15 +375,15 @@ fn extract_file(
             },
             true,
         ),
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (
+        Err(error) if replace && error.kind() == io::ErrorKind::AlreadyExists => (
             output::temporary_file(target.parent().expect("validated target"))?,
             false,
         ),
         Err(error) => return Err(ArchiveError::io(&target, error)),
     };
-    output::verify_file_handle_within_root(root, temporary.file(), &temporary.path)?;
+    verified_root.verify(root, temporary.file(), &temporary.path)?;
     let mut current = 0u64;
-    loop {
+    let mut fill = |buffer: &mut [u8]| -> ArchiveResult<usize> {
         check_cancel(cancel)?;
         if progress.stop.load(Ordering::Relaxed) {
             return Err(ArchiveError::Cancelled);
@@ -337,7 +392,7 @@ fn extract_file(
             .read(buffer)
             .map_err(|e| ArchiveError::io(&target, e))?;
         if amount == 0 {
-            break;
+            return Ok(0);
         } // CRC/AES authentication must complete before installing.
         current = checked_add_with_limit(
             current,
@@ -346,13 +401,27 @@ fn extract_file(
             "ZIP file bytes",
         )?;
         if current > job.size {
-            return Err(ArchiveError::InvalidArchive(target));
+            return Err(ArchiveError::InvalidArchive(target.clone()));
         }
         progress.advance(job, current, amount as u64, false)?;
+        Ok(amount)
+    };
+    let mut write = |bytes: &[u8]| {
         temporary
             .file_mut()
-            .write_all(&buffer[..amount])
-            .map_err(|e| ArchiveError::io(&temporary.path, e))?;
+            .write_all(bytes)
+            .map_err(|e| ArchiveError::io(&temporary.path, e))
+    };
+    if overlap && job.deflated && job.size >= 8 * 1024 * 1024 {
+        write_overlapped(buffer, fill, write)?;
+    } else {
+        loop {
+            let n = fill(buffer)?;
+            if n == 0 {
+                break;
+            }
+            write(&buffer[..n])?;
+        }
     }
     if current != job.size {
         return Err(ArchiveError::InvalidArchive(target));
@@ -523,6 +592,7 @@ pub(super) fn extract(
             },
             size: entry.size(),
             directory: entry.is_dir(),
+            deflated: entry.compression() == CompressionMethod::Deflated,
             modified: entry.last_modified().and_then(modified_time),
         });
     }
@@ -530,7 +600,7 @@ pub(super) fn extract(
     ensure_no_reparse_ancestors(destination, destination)?;
     fs::create_dir_all(destination).map_err(|e| ArchiveError::io(destination, e))?;
     let root = fs::canonicalize(destination).map_err(|e| ArchiveError::io(destination, e))?;
-    output::verified_root_final_path(&root)?;
+    let verified_root = output::ExtractionRoot::open(&root)?;
     let effective_options =
         crate::archive::disk_space::extraction_options(&root, Some(total), options)?;
     let options = &effective_options;
@@ -548,10 +618,10 @@ pub(super) fn extract(
         jobs.iter()
             .map(|job| (job.relative.as_path(), job.directory)),
     );
-    let workers = if unique && (total >= 256 * 1024 || jobs.len() >= 128) {
-        (options.threads.sevenzip_threads().unwrap_or(1) as usize)
-            .clamp(1, 32)
-            .min(jobs.len().max(1))
+    let budget = (options.threads.sevenzip_threads().unwrap_or(1) as usize).clamp(1, 32);
+    let files = jobs.iter().filter(|job| !job.directory).count();
+    let workers = if unique && (total >= 256 * 1024 || files >= 64) {
+        budget.min(files.max(1))
     } else {
         1
     };
@@ -573,14 +643,25 @@ pub(super) fn extract(
     };
     let mut sequential_buffer = vec![0; stream_buffer_size(sequential_size)];
     for batch in jobs.chunks(batch_size) {
-        let mut ready = Vec::new();
-        for job in batch {
+        let mut ready = Vec::with_capacity(batch.len());
+        // Only independent paths reach the pool. Inspect them concurrently,
+        // but preserve archive order for prompts and directory creation.
+        let inspect = |job: &Job| {
             check_cancel(cancel)?;
             let target = root.join(&job.relative);
-            // has_type_conflict checks every existing component below the root
-            // for reparse points as it walks the path.
             ensure_no_reparse_ancestors(&root, &root)?;
-            if crate::archive::path_safety::has_type_conflict(&root, &target, job.directory)? {
+            let status = inspect_output_path(&root, &target, job.directory)?;
+            Ok::<_, ArchiveError>((target, status))
+        };
+        let checked = if let Some(pool) = &pool {
+            pool.install(|| batch.par_iter().map(inspect).collect::<Vec<_>>())
+        } else {
+            vec![inspect(&batch[0])]
+        };
+        for (job, result) in batch.iter().zip(checked) {
+            check_cancel(cancel)?;
+            let (target, status) = result?;
+            if matches!(status, OutputPath::Conflict) {
                 compatibility.skip_entry("file/directory type conflict", &job.relative);
                 continue;
             }
@@ -594,17 +675,20 @@ pub(super) fn extract(
                     }
                 }
             } else {
-                match output::resolve_existing(&target, &mut policy, conflicts)? {
-                    output::ConflictAction::Skip => {
-                        skipped += 1;
-                        continue;
-                    }
-                    output::ConflictAction::Overwrite => {}
+                let replace = matches!(status, OutputPath::Existing);
+                if replace
+                    && matches!(
+                        output::resolve_existing(&target, &mut policy, conflicts)?,
+                        output::ConflictAction::Skip
+                    )
+                {
+                    skipped += 1;
+                    continue;
                 }
                 if prepared.insert(target.parent().expect("validated target").to_owned()) {
                     output::ensure_parent_directories(&root, &target)?;
                 }
-                ready.push(job);
+                ready.push((job, replace));
             }
         }
         let results = if let Some(pool) = &pool {
@@ -614,13 +698,16 @@ pub(super) fn extract(
                     .par_chunks(chunk_size)
                     .map(|chunk| {
                         let mut reader = archive.clone();
-                        let largest = chunk.iter().map(|job| job.size).max().unwrap_or(0);
+                        let largest = chunk.iter().map(|(job, _)| job.size).max().unwrap_or(0);
                         let mut buffer = vec![0; stream_buffer_size(largest)];
-                        let result = chunk.iter().try_for_each(|job| {
+                        let result = chunk.iter().try_for_each(|&(job, replace)| {
                             extract_file(
                                 &mut reader,
                                 &root,
+                                &verified_root,
                                 job,
+                                replace,
+                                false,
                                 options,
                                 &progress,
                                 cancel,
@@ -636,11 +723,14 @@ pub(super) fn extract(
                     .collect::<Vec<_>>()
             })
         } else {
-            vec![ready.iter().try_for_each(|job| {
+            vec![ready.iter().try_for_each(|&(job, replace)| {
                 extract_file(
                     &mut sequential_archive,
                     &root,
+                    &verified_root,
                     job,
+                    replace,
+                    budget > 1 && files == 1,
                     options,
                     &progress,
                     cancel,
@@ -685,6 +775,36 @@ pub(super) fn extract(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlapped_writer_preserves_order_and_propagates_both_errors() {
+        let mut buffer = [0; 64];
+        let source: Vec<u8> = (0..251).collect();
+        let mut input = source.as_slice();
+        let mut output = Vec::new();
+        write_overlapped(
+            &mut buffer,
+            |b| Ok(input.read(b).unwrap()),
+            |b| {
+                output.extend_from_slice(b);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(output, source);
+        assert!(matches!(
+            write_overlapped(
+                &mut buffer,
+                |_| Ok(1),
+                |_| Err(ArchiveError::Worker("disk".into()))
+            ),
+            Err(ArchiveError::Worker(_))
+        ));
+        assert!(matches!(
+            write_overlapped(&mut buffer, |_| Err(ArchiveError::Cancelled), |_| Ok(())),
+            Err(ArchiveError::Cancelled)
+        ));
+    }
 
     #[test]
     fn cached_reads_handle_seeks_clones_and_volume_boundaries() {

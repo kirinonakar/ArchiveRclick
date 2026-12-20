@@ -189,14 +189,61 @@ pub(crate) fn verify_directory_handle(root: &Path, directory: &Path) -> ArchiveR
     }
 }
 
+/// Keep a non-delete-shared handle alive while using the resolved root.
+/// If another program already holds delete access, fall back to resolving
+/// the root on every file as before.
+pub(crate) struct ExtractionRoot {
+    pinned: Option<(File, PathBuf)>,
+}
+
+impl ExtractionRoot {
+    pub(crate) fn open(root: &Path) -> ArchiveResult<Self> {
+        let pinned = match OpenOptions::new()
+            .read(true)
+            .share_mode(3) // FILE_SHARE_READ | FILE_SHARE_WRITE
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(root)
+        {
+            Ok(handle) => {
+                let metadata = handle.metadata().map_err(|e| ArchiveError::io(root, e))?;
+                if is_reparse(&metadata) {
+                    return Err(ArchiveError::ReparsePoint(root.to_owned()));
+                }
+                let path = final_path_by_handle(&handle, root)?;
+                Some((handle, path))
+            }
+            Err(_) => {
+                verified_root_final_path(root)?;
+                None
+            }
+        };
+        Ok(Self { pinned })
+    }
+
+    pub(crate) fn verify(&self, root: &Path, file: &File, subject: &Path) -> ArchiveResult<()> {
+        match &self.pinned {
+            Some((_, resolved)) => verify_resolved_file(root, resolved, file, subject),
+            None => verify_file_handle_within_root(root, file, subject),
+        }
+    }
+}
+
 pub(crate) fn verify_file_handle_within_root(
     root: &Path,
     file: &File,
     subject: &Path,
 ) -> ArchiveResult<()> {
-    let root_final = verified_root_final_path(root)?;
+    verify_resolved_file(root, &verified_root_final_path(root)?, file, subject)
+}
+
+fn verify_resolved_file(
+    root: &Path,
+    root_final: &Path,
+    file: &File,
+    subject: &Path,
+) -> ArchiveResult<()> {
     let resolved = final_path_by_handle(file, subject)?;
-    if path_is_within_case_insensitive(&resolved, &root_final) {
+    if path_is_within_case_insensitive(&resolved, root_final) {
         Ok(())
     } else {
         Err(ArchiveError::UnsafeEntryPath(format!(
