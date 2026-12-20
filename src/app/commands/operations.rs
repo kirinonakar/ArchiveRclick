@@ -168,8 +168,14 @@ pub(super) fn start_extract(
         update_progress_window_details(&weak_progress_updates, snapshot)
     };
     std::thread::spawn(move || {
-        (options.total_entries_hint, options.total_bytes_hint) =
-            extraction_progress_hints(listing.as_deref(), &options.selection, &cancel);
+        // The flate ZIP path computes exact totals from its validated jobs.
+        // Avoid walking the entire GUI listing again for a small selection.
+        if options.zip_backend == ZipBackend::SevenZip
+            || !listing.as_ref().is_some_and(|l| l.format_name == "ZIP")
+        {
+            (options.total_entries_hint, options.total_bytes_hint) =
+                extraction_progress_hints(listing.as_deref(), &options.selection, &cancel);
+        }
         drop(listing);
         let result = engine.extract(
             &archive,

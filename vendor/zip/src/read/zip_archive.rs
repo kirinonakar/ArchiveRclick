@@ -226,6 +226,14 @@ impl<R: Read + Seek> ZipArchive<R> {
         config: Config,
         reader: &mut R,
     ) -> ZipResult<ArchiveMetadataBuilder> {
+        Self::get_metadata_filtered(config, reader, None)
+    }
+
+    fn get_metadata_filtered(
+        config: Config,
+        reader: &mut R,
+        retain: Option<&dyn Fn(&[u8], bool) -> bool>,
+    ) -> ZipResult<ArchiveMetadataBuilder> {
         // End of the probed region, initially set to the end of the file
         let file_len = reader.seek(SeekFrom::End(0))?;
         let mut last_err = None;
@@ -264,9 +272,9 @@ impl<R: Read + Seek> ZipArchive<R> {
             };
 
             // Turn EOCD into internal representation.
-            match CentralDirectoryInfo::try_from(&cde)
-                .and_then(|info| Self::read_central_header(&info, config, reader, &mut cd_chains))
-            {
+            match CentralDirectoryInfo::try_from(&cde).and_then(|info| {
+                Self::read_central_header(&info, config, reader, &mut cd_chains, retain)
+            }) {
                 Ok(shared) => {
                     let zip64_extensible_data_sector = if let Some(eocd64) = cde.eocd64 {
                         eocd64.data.zip64_extensible_data_sector
@@ -323,6 +331,7 @@ impl<R: Read + Seek> ZipArchive<R> {
         config: Config,
         reader: &mut R,
         cd_chains: &mut CentralDirectoryChains,
+        retain: Option<&dyn Fn(&[u8], bool) -> bool>,
     ) -> Result<SharedBuilder, ZipError> {
         if config
             .max_entries
@@ -362,7 +371,8 @@ impl<R: Read + Seek> ZipArchive<R> {
         }
 
         // Decode independently of the candidate so later candidates can reuse `cd_chains`.
-        let mut files = IndexMap::with_capacity(file_capacity);
+        let mut files = IndexMap::with_capacity(if retain.is_some() { 0 } else { file_capacity });
+        let mut retained = 0;
         let mut chain = Vec::with_capacity(file_capacity);
         let mut central_header_start = dir_info.directory_start;
         reader.seek(SeekFrom::Start(central_header_start))?;
@@ -385,7 +395,21 @@ impl<R: Read + Seek> ZipArchive<R> {
                         ));
                     }
                     chain.push(central_header_start);
-                    files.insert(file_name_raw, file);
+                    if retain.is_none_or(|keep| {
+                        keep(
+                            &file_name_raw,
+                            file.flags
+                                .matching(crate::format::flags::ZipFlags::LanguageEncoding),
+                        )
+                    }) {
+                        retained += 1;
+                        files.insert(file_name_raw, file);
+                    } else {
+                        // A discarded entry must still pass the offset check below.
+                        file.header_start
+                            .checked_add(dir_info.archive_offset)
+                            .ok_or_else(|| invalid!("Archive header is too large"))?;
+                    }
                     central_header_start = next;
                 }
                 Err(e) => {
@@ -407,7 +431,7 @@ impl<R: Read + Seek> ZipArchive<R> {
 
         Ok(SharedBuilder {
             files,
-            raw_file_count: chain.len(),
+            raw_file_count: retained,
             offset: dir_info.archive_offset,
             dir_start: dir_info.directory_start,
             config,
@@ -516,6 +540,23 @@ impl<R: Read + Seek> ZipArchive<R> {
         let shared = Self::get_metadata(config, &mut reader)?.build();
 
         Ok(ZipArchive {
+            reader,
+            shared: Arc::new(shared),
+        })
+    }
+
+    /// Read and validate every central header, retaining only matching names.
+    /// The predicate receives raw name bytes and the UTF-8 flag.
+    /// Limits apply to the full directory. Indices and duplicate detection
+    /// refer to the retained entries. The predicate may run on rejected EOCD
+    /// candidates, so it must not perform extraction or other side effects.
+    pub fn with_config_filtered(
+        config: Config,
+        mut reader: R,
+        retain: &dyn Fn(&[u8], bool) -> bool,
+    ) -> ZipResult<Self> {
+        let shared = Self::get_metadata_filtered(config, &mut reader, Some(retain))?.build();
+        Ok(Self {
             reader,
             shared: Arc::new(shared),
         })

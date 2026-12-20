@@ -19,6 +19,39 @@ impl CompositeEngine {
         }
     }
 
+    /// Resolve command-line filters from the same directory used to extract.
+    /// Return None before writing anything when the caller needs native listing.
+    /// The filter's second argument permits conservative matches while
+    /// pruning the index. Include potential descendants in that pass.
+    pub fn try_extract_filtered_zip(
+        &self,
+        archive: &Path,
+        destination: &Path,
+        options: &ExtractOptions,
+        progress: &dyn ProgressSink,
+        conflicts: &dyn ConflictResolver,
+        cancel: &CancellationToken,
+        filter: &dyn Fn(&str, bool) -> bool,
+    ) -> ArchiveResult<Option<OperationSummary>> {
+        if options.zip_backend == crate::archive::ZipBackend::SevenZip
+            || !matches!(
+                archive_format(archive),
+                Some(ReadFormat::Zip | ReadFormat::ZipVolume)
+            )
+        {
+            return Ok(None);
+        }
+        super::zip_extract::extract(
+            archive,
+            destination,
+            options,
+            progress,
+            conflicts,
+            cancel,
+            Some(filter),
+        )
+    }
+
     fn read_engine(&self, format: Option<ReadFormat>) -> ArchiveResult<&dyn ArchiveEngine> {
         if let Some(format) = format {
             if let Some(sevenzip) = &self.sevenzip
@@ -111,6 +144,7 @@ impl ArchiveEngine for CompositeEngine {
                 progress,
                 conflicts,
                 cancel,
+                None,
             )?
         {
             return Ok(summary);

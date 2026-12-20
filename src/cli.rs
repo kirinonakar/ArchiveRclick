@@ -323,6 +323,7 @@ fn wildcard(p: &[char], v: &[char]) -> bool {
 struct Filters {
     names: HashSet<String>,
     prefixes: HashSet<PathBuf>,
+    zip_candidates: HashSet<String>,
     masks: Vec<Vec<char>>,
 }
 
@@ -333,7 +334,14 @@ impl Filters {
             if pattern.contains(['*', '?']) {
                 filters.masks.push(compile_mask(pattern));
             } else {
-                filters.names.insert(normalized(pattern));
+                let name = normalized(pattern);
+                filters.zip_candidates.insert(
+                    name.split('/')
+                        .filter(|p| !p.is_empty() && *p != ".")
+                        .collect::<Vec<_>>()
+                        .join("/"),
+                );
+                filters.names.insert(name);
                 filters.prefixes.insert(PathBuf::from(pattern));
             }
         }
@@ -341,8 +349,15 @@ impl Filters {
     }
 
     fn matches_name(&self, value: &str) -> bool {
-        let name = normalized(value);
-        if self.names.contains(&name) {
+        let owned;
+        let name =
+            if value.is_ascii() && !value.bytes().any(|b| b == b'\\' || b.is_ascii_uppercase()) {
+                value
+            } else {
+                owned = normalized(value);
+                &owned
+            };
+        if self.names.contains(name) {
             return true;
         }
         if self.masks.is_empty() {
@@ -352,12 +367,35 @@ impl Filters {
         self.masks.iter().any(|mask| wildcard(mask, &chars))
     }
 
-    fn matches(&self, entry: &ArchiveEntry, recursive: bool) -> bool {
-        self.matches_name(&entry.display_path)
+    fn matches_zip(&self, name: &str, recursive: bool, pruning: bool) -> bool {
+        if pruning {
+            // Wildcards and recursive masks need the complete parent context.
+            if recursive || !self.masks.is_empty() || self.zip_candidates.contains("") {
+                return true;
+            }
+            let owned;
+            let name =
+                if name.is_ascii() && !name.bytes().any(|b| b == b'\\' || b.is_ascii_uppercase()) {
+                    name
+                } else {
+                    owned = normalized(name);
+                    &owned
+                };
+            // Keep children of matching folders, including explicit directory
+            // entries that occur later and selectors with trailing separators.
+            return self.zip_candidates.contains(name)
+                || name.match_indices('/').enumerate().any(|(depth, (i, _))| {
+                    depth >= 32 || self.zip_candidates.contains(&name[..i])
+                });
+        }
+        self.matches(name, Path::new(name), recursive)
+    }
+
+    fn matches(&self, name: &str, path: &Path, recursive: bool) -> bool {
+        self.matches_name(name)
             || (recursive
-                && self.matches_name(&entry.path.file_name().unwrap_or_default().to_string_lossy()))
-            || (!self.prefixes.is_empty()
-                && entry.path.ancestors().any(|p| self.prefixes.contains(p)))
+                && self.matches_name(&path.file_name().unwrap_or_default().to_string_lossy()))
+            || (!self.prefixes.is_empty() && path.ancestors().any(|p| self.prefixes.contains(p)))
     }
 }
 
@@ -509,8 +547,26 @@ fn run(mut args: Args) -> Result<i32, (i32, String)> {
                 &cancel,
             )
             .map_err(archive_error)?,
-        _ => {
+        _ => 'extract: {
+            args.extract.flatten_paths = args.command == "e";
             if args.command == "l" || !args.files.is_empty() {
+                let filters = Filters::new(&args.files);
+                #[cfg(windows)]
+                if args.command != "l"
+                    && let Some(result) = engine
+                        .try_extract_filtered_zip(
+                            &args.archive,
+                            &args.output,
+                            &args.extract,
+                            &progress,
+                            &ConsoleConflict,
+                            &cancel,
+                            &|name, pruning| filters.matches_zip(name, args.recursive, pruning),
+                        )
+                        .map_err(archive_error)?
+                {
+                    break 'extract result;
+                }
                 let listing = engine
                     .list(
                         &args.archive,
@@ -520,9 +576,9 @@ fn run(mut args: Args) -> Result<i32, (i32, String)> {
                         &cancel,
                     )
                     .map_err(archive_error)?;
-                let filters = Filters::new(&args.files);
                 let selected = listing.entries.into_iter().filter(|entry| {
-                    args.files.is_empty() || filters.matches(entry, args.recursive)
+                    args.files.is_empty()
+                        || filters.matches(&entry.display_path, &entry.path, args.recursive)
                 });
                 if args.command == "l" {
                     println!(
@@ -569,7 +625,6 @@ fn run(mut args: Args) -> Result<i32, (i32, String)> {
                 }
                 args.extract.selection = ExtractSelection::Indexed(paths.into());
             }
-            args.extract.flatten_paths = args.command == "e";
             engine
                 .extract(
                     &args.archive,
@@ -713,6 +768,15 @@ mod zip_backend_tests {
             assert_eq!(args.create.zip_backend, backend);
             assert_eq!(args.extract.zip_backend, backend);
         }
+    }
+
+    #[test]
+    fn zip_pruning_keeps_possible_descendants() {
+        let filters = Filters::new(&["DIR/".into(), "sub\\File.txt".into()]);
+        assert!(filters.matches_zip("dir/child", false, true));
+        assert!(filters.matches_zip("sub/file.txt", false, true));
+        assert!(!filters.matches_zip("directory/child", false, true));
+        assert!(filters.matches_zip("deep/sub/file.txt", true, true));
     }
 
     #[test]

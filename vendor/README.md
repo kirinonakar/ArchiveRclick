@@ -36,6 +36,10 @@ Additional ZIP changes:
   CRC, size and AES authentication path.
 - `read/zipfile.rs`: `has_unicode_name` preserves legacy-codepage decisions.
   The app uses upstream `by_index_data` for metadata-only access.
+- `read/zip_archive.rs` adds `with_config_filtered` to retain only candidate
+  ZIP entries during a selective read. The original header parser and limits
+  still apply to the entire central directory. Filtered archives expose
+  compact indices and duplicate counts for the retained subset only.
 - `read/config.rs`, `read/zip_archive.rs`: optional metadata entry and byte
   limits bound allocations for `ZipArchive` before extraction.
 

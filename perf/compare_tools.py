@@ -15,7 +15,7 @@ import zipfile
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--baseline", type=Path)
 parser.add_argument("--runs", type=int, default=3)
-parser.add_argument("--case", action="append", choices=["small", "mixed", "single", "7z", "selective", "large", "random", "gzip", "hybrid"])
+parser.add_argument("--case", action="append", choices=["small", "mixed", "single", "7z", "selective", "large", "random", "gzip", "hybrid", "select100k", "select-many", "select-nested", "select-deflate", "tiny"])
 parser.add_argument("--zlib-ng", action="store_true", help="include ArchiveRclick zlib-ng on ZIP cases")
 parser.add_argument("--local-only", action="store_true")
 args = parser.parse_args()
@@ -48,7 +48,7 @@ def run(name, cwd, archive, extract=False, member=None):
         if exe != seven:
             cmd.append("-zip-backend=zlib-ng" if name == "ArchiveRclick-ng" else "-zip-backend=zlib-rs")
     if member:
-        cmd.append(member)
+        cmd.extend(member)
     start = time.perf_counter()
     subprocess.run([exe, *cmd], cwd=cwd, check=True, stdout=subprocess.DEVNULL, timeout=180)
     return round((time.perf_counter() - start) * 1000, 2)
@@ -103,35 +103,50 @@ def fixture(data, case):
             (data / f"{i}.bin").write_bytes(payload)
 
 
-def selective(root):
-    # Isolate ZIP metadata processing from the cost of creating thousands of files.
+def selective(root, case):
+    # Measure indexing separately from the cost of creating thousands of files.
     archive = root / "many.zip"
-    with zipfile.ZipFile(archive, "w") as z:
-        for i in range(20000):
-            z.writestr(f"entry{i}.txt", str(i))
+    total = 100000 if case in ("select100k", "select-nested", "select-deflate") else 20000
+    if case == "tiny":
+        total = 600
+    selected = 100 if case == "select-many" else 1
+    expected = {}
+    members = []
+    method = zipfile.ZIP_DEFLATED if case == "select-deflate" else zipfile.ZIP_STORED
+    with zipfile.ZipFile(archive, "w", compression=method) as z:
+        for i in range(total):
+            name = f"entry{i}.txt"
+            if case == "select-nested":
+                name = f"project/section{i // 1000}/{name}"
+            data = str(i).encode()
+            if case == "select-deflate":
+                data = (f"row {i:06d}: log entry for test\n".encode() * 80)[:2048]
+            z.writestr(name, data)
+            if case == "tiny" or i >= total - selected:
+                expected[name] = hashlib.sha256(data).hexdigest()
+                if case != "tiny":
+                    members.append(name.replace("/", os.sep))
     order = list(tools)
-    member = "entry19999.txt"
-    expected = {member: hashlib.sha256(b"19999").hexdigest()}
     for iteration in range(args.runs + 1):
         for name in order:
             with tempfile.TemporaryDirectory(dir=root) as work:
-                ms = run(name, work, archive, True, member)
+                ms = run(name, work, archive, True, members)
                 if hashes(Path(work) / "out") != expected:
                     raise ValueError((name, "selection verification failed"))
-                rows.append(dict(case="selective", tool=name, iteration=iteration, extract_ms=ms))
+                rows.append(dict(case=case, tool=name, iteration=iteration, extract_ms=ms))
                 report.write_text(json.dumps(rows, indent=2))
         order = order[1:] + order[:1]
     for name in tools:
-        samples = [r["extract_ms"] for r in rows if r["case"] == "selective"
+        samples = [r["extract_ms"] for r in rows if r["case"] == case
                    and r["tool"] == name and r["iteration"]]
-        print("median selective", name, statistics.median(samples), flush=True)
+        print("median", case, name, statistics.median(samples), flush=True)
 
 
 for case in args.case or ["small", "mixed", "single", "7z"]:
     with tempfile.TemporaryDirectory(dir=results) as tmp:
         root = Path(tmp).resolve()
-        if case == "selective":
-            selective(root)
+        if case in ("selective", "select100k", "select-many", "select-nested", "select-deflate", "tiny"):
+            selective(root, case)
             continue
         fixture(root / "data", case)
         expected = hashes(root)

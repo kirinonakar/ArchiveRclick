@@ -1,6 +1,6 @@
 //! Selected flate2 ZIP decoding, with shared metadata and bounded parallel I/O.
 use super::*;
-use crate::archive::{ZipBackend, libarchive::output};
+use crate::archive::{ExtractSelection, ZipBackend, libarchive::output};
 use rayon::prelude::*;
 use std::{io, os::windows::fs::FileExt};
 use zip::{CompressionMethod, ZipArchive, read::ZipReadOptions};
@@ -187,6 +187,33 @@ impl ZipPathnames {
     }
 }
 
+fn decoded_name<'a>(
+    archive: &ZipArchive<ZipInput>,
+    path: &Path,
+    index: usize,
+    raw: &'a [u8],
+    codepage: u32,
+) -> ArchiveResult<std::borrow::Cow<'a, str>> {
+    if codepage == 0 && plain_ascii(raw) {
+        return Ok(String::from_utf8_lossy(raw));
+    }
+    let entry = archive
+        .by_index_data(index)
+        .map_err(|e| zip_error(path, e))?;
+    if entry.has_unicode_name() {
+        return Ok(String::from_utf8_lossy(raw));
+    }
+    let name = match encoding::decode_name_with_codepage(raw, codepage) {
+        Some(name) => name,
+        None => entry.name().map_err(|e| zip_error(path, e))?.into_owned(),
+    };
+    Ok(std::borrow::Cow::Owned(name))
+}
+
+fn plain_ascii(raw: &[u8]) -> bool {
+    raw.is_ascii() && !raw.contains(&0x1b) // ISO-2022-JP escapes are seven-bit too.
+}
+
 fn zip_name_record(raw_name: &[u8], has_unicode_name: bool) -> format::ZipNameRecord {
     format::ZipNameRecord {
         raw_name: raw_name.to_vec(),
@@ -358,43 +385,94 @@ pub(super) fn extract(
     sink: &dyn ProgressSink,
     conflicts: &dyn ConflictResolver,
     cancel: &CancellationToken,
+    filter: Option<&dyn Fn(&str, bool) -> bool>,
 ) -> ArchiveResult<Option<OperationSummary>> {
     check_cancel(cancel)?;
     let includes = options.selection.matcher();
     let zone_identifier =
         crate::archive::zone_identifier::ZoneIdentifier::read(path, options.copy_zone_identifier)?;
     let input = ZipInput::open(path, cancel)?;
-    let archive = ZipArchive::with_config(
-        zip::read::Config {
-            max_entries: Some(MAX_LIST_ENTRIES as usize),
-            max_metadata_bytes: Some(MAX_LIST_PATH_BYTES),
-            ..Default::default()
-        },
-        input,
-    )
+    let config = zip::read::Config {
+        max_entries: Some(MAX_LIST_ENTRIES as usize),
+        max_metadata_bytes: Some(MAX_LIST_PATH_BYTES),
+        ..Default::default()
+    };
+    let selected = filter.is_some() || !matches!(options.selection, ExtractSelection::All);
+    let archive = if selected && options.pathname_codepage == 0 {
+        ZipArchive::with_config_filtered(config, input, &|raw, utf8| {
+            // Never discard traversal candidates or bytes that may influence
+            // codepage detection. Complex names go through the full policy.
+            if (!utf8 && !plain_ascii(raw)) || raw.is_empty() || raw.contains(&b':') {
+                return true;
+            }
+            let Ok(name) = std::str::from_utf8(raw) else {
+                return true;
+            };
+            if name
+                .split(['/', '\\'])
+                .any(|part| matches!(part, "" | "." | ".."))
+            {
+                return true;
+            }
+            // A filter matching an explicit directory also selects children,
+            // even when the directory entry occurs later in the archive.
+            match filter {
+                Some(matches) => matches(name, true),
+                None => includes(Path::new(name)),
+            }
+        })
+    } else {
+        ZipArchive::with_config(config, input)
+    }
     .map_err(|e| zip_error(path, e))?;
-    let mut records = Vec::with_capacity(archive.len());
-    for index in 0..archive.len() {
-        check_cancel(cancel)?;
-        let entry = archive
-            .by_index_data(index)
-            .map_err(|e| zip_error(path, e))?;
-        records.push(zip_name_record(entry.name_raw(), entry.has_unicode_name()));
+    check_cancel(cancel)?;
+
+    // Only legacy names contribute to auto-detection. Avoid a copy of every
+    // ASCII/UTF-8 name and keep borrowed names for the common case.
+    let mut legacy = Vec::new();
+    if options.pathname_codepage == 0 {
+        for (index, raw) in archive.file_names_raw().enumerate() {
+            check_cancel(cancel)?;
+            if !plain_ascii(raw)
+                && !archive
+                    .by_index_data(index)
+                    .map_err(|e| zip_error(path, e))?
+                    .has_unicode_name()
+            {
+                legacy.push(zip_name_record(raw, false));
+            }
+        }
     }
     let codepage =
-        effective_zip_codepage(ReadFormat::Zip, options.pathname_codepage, Some(&records));
+        effective_zip_codepage(ReadFormat::Zip, options.pathname_codepage, Some(&legacy));
+    drop(legacy);
+    let mut paths = HashSet::new();
+    if let Some(matches) = filter {
+        for (index, raw) in archive.file_names_raw().enumerate() {
+            check_cancel(cancel)?;
+            let name = decoded_name(&archive, path, index, raw, codepage)?;
+            if matches(&name, false) {
+                paths.insert(PathBuf::from(name.as_ref()));
+            }
+        }
+        if paths.is_empty() {
+            return Err(ArchiveError::InvalidInput(
+                "No archive entries match the file filters".into(),
+            ));
+        }
+    }
+    let selected_path = |path: &Path| {
+        includes(path) && (filter.is_none() || path.ancestors().any(|p| paths.contains(p)))
+    };
     let mut jobs = Vec::new();
     let mut total = 0;
     let mut compatibility = OperationSummary::default();
-    for (index, record) in records.iter().enumerate() {
+    for (index, raw) in archive.file_names_raw().enumerate() {
         check_cancel(cancel)?;
         let entry = archive
             .by_index_data(index)
             .map_err(|e| zip_error(path, e))?;
-        let name = match format::decode_zip_name(record, codepage) {
-            Some(name) => name,
-            None => entry.name().map_err(|e| zip_error(path, e))?.into_owned(),
-        };
+        let name = decoded_name(&archive, path, index, raw, codepage)?;
         let kind = if entry.is_symlink()
             || entry
                 .unix_mode()
@@ -407,10 +485,10 @@ pub(super) fn extract(
             ArchiveEntryKind::File
         };
         let Some(relative) = crate::archive::extraction_policy::selected_path(
-            Path::new(&name),
+            Path::new(name.as_ref()),
             kind,
             options,
-            &includes,
+            &selected_path,
             &mut compatibility,
         )?
         else {
@@ -448,7 +526,7 @@ pub(super) fn extract(
             modified: entry.last_modified().and_then(modified_time),
         });
     }
-    drop(records);
+    drop(paths);
     ensure_no_reparse_ancestors(destination, destination)?;
     fs::create_dir_all(destination).map_err(|e| ArchiveError::io(destination, e))?;
     let root = fs::canonicalize(destination).map_err(|e| ArchiveError::io(destination, e))?;
@@ -470,7 +548,7 @@ pub(super) fn extract(
         jobs.iter()
             .map(|job| (job.relative.as_path(), job.directory)),
     );
-    let workers = if unique && total >= 256 * 1024 {
+    let workers = if unique && (total >= 256 * 1024 || jobs.len() >= 128) {
         (options.threads.sevenzip_threads().unwrap_or(1) as usize)
             .clamp(1, 32)
             .min(jobs.len().max(1))
@@ -488,7 +566,12 @@ pub(super) fn extract(
     // metadata clone is cheap; each chunk reuses its reader and 1 MiB output buffer.
     let batch_size = if workers == 1 { 1 } else { workers * 32 };
     let mut sequential_archive = archive.clone();
-    let mut sequential_buffer = vec![0; STREAM_BUFFER_SIZE];
+    let sequential_size = if pool.is_none() {
+        jobs.iter().map(|job| job.size).max().unwrap_or(0)
+    } else {
+        0
+    };
+    let mut sequential_buffer = vec![0; stream_buffer_size(sequential_size)];
     for batch in jobs.chunks(batch_size) {
         let mut ready = Vec::new();
         for job in batch {

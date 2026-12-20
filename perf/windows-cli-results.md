@@ -1,5 +1,23 @@
 # ArchiveRclick CLI comparison on Windows
 
+## ZIP extraction with selection during indexing
+
+Intel Core i5-13600K, ArchiveRclick 1.3.6 with zlib-rs, 7-Zip 26.06, Bandizip 7.47 Beta and KingZip 1.9.6. The baseline is the CLI built before the selection changes (7f948a0). Median milliseconds include process launch and file I/O. Each case rotates tool order, excludes one warm-up and verifies the extracted paths and SHA-256 hashes. Each tool reads the same archive. These CLI measurements include savings from eliminating the preliminary CLI listing. The GUI already has a listing, so its gain needs separate measurement.
+
+| ZIP input and selection | Runs | Baseline | ArchiveRclick | 7-Zip | Bandizip | KingZip |
+|---|---:|---:|---:|---:|---:|---:|
+| 1 of 20,000 | 5 | 94.88 | 13.91 | 24.95 | 29.42 | 38.76 |
+| 1 of 100,000 | 5 | 417.51 | 27.27 | 65.02 | 100.45 | 123.40 |
+| 1 of 100,000 nested | 5 | 466.87 | 29.60 | 101.42 | 117.72 | 135.26 |
+| 100 of 20,000 | 5 | 166.27 | 68.35 | 89.97 | 321.93 | 236.78 |
+| 1 of 100,000 DEFLATE | 3 | 398.04 | 24.26 | 64.43 | 89.90 | 118.05 |
+| All 600 tiny files | 3 | 220.76 | 139.77 | 225.95 | 167.42 | 117.25 |
+| All 600 text files | 3 | 159.84 | 210.15 | 421.92 | 257.82 | 168.71 |
+| All 16 mixed files, 64 MiB | 3 | 32.58 | 36.91 | 103.11 | 60.97 | 52.28 |
+| One SQL file, 64 MiB | 3 | 79.48 | 77.93 | 130.51 | 141.01 | 62.84 |
+
+A separate 9-run comparison of the 600 text files gave 154.37 ms for the baseline and 151.73 ms for the new build. See [the benchmark instructions](README.md#windows-cli-comparison) for inputs and commands.
+
 ## Adaptive DEFLATE stored blocks
 
 Intel Core i5-13600K, ArchiveRclick 1.3.6 (zlib-rs), 7-Zip 26.06, Bandizip 7.47 Beta and KingZip 1.9.6. Baseline includes parallel single-file compression without the incompressibility check. Each tool used level 5 and automatic threads. Medians include startup and I/O for three timed runs after one warm-up. Each extractor reads the same archive made by 7-Zip. File names and SHA-256 digests were verified outside the timed section.

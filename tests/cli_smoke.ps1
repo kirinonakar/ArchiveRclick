@@ -88,6 +88,13 @@ try {
     Invoke-Cli @('x', 'sample.zip', '*.txt', '-r', '-oselected', '-y') | Out-Null
     Assert-Content 'selected\input folder\한글.txt' 'UTF-8 한글 payload'
     if (Test-Path -LiteralPath (Join-Path $scratch 'selected\input folder\nested\data.bin')) { throw 'Filter failed' }
+    foreach ($backend in @('zlib-rs','zlib-ng')) {
+        Invoke-Cli @('x', 'sample.zip', 'INPUT FOLDER/NESTED/DATA.BIN', "-zip-backend=$backend", "-oexact-$backend", '-y') | Out-Null
+        Assert-Content "exact-$backend\input folder\nested\data.bin" 'nested payload'
+        if (Test-Path -LiteralPath (Join-Path $scratch "exact-$backend\input folder\README")) { throw 'Exact filter expanded unexpectedly' }
+        Invoke-Cli @('x', 'sample.zip', 'absent.txt', "-zip-backend=$backend", "-oabsent-$backend", '-y') -ExpectedExit 2 | Out-Null
+        if (Test-Path -LiteralPath (Join-Path $scratch "absent-$backend")) { throw 'Missing filter created output' }
+    }
     [IO.File]::WriteAllText((Join-Path $scratch 'flat-zip\data.bin'), 'keep me')
     Invoke-Cli @('e', 'sample.zip', '-oflat-zip', '-aos') | Out-Null
     Assert-Content 'flat-zip\data.bin' 'keep me'
@@ -130,10 +137,13 @@ try {
     Write-Host 'PASS flattened duplicate filename conflict handling (zip/7z/tar)'
     $unsafeZip = [IO.Compression.ZipFile]::Open((Join-Path $scratch 'unsafe.zip'), [IO.Compression.ZipArchiveMode]::Create)
     try {
+        $null = $unsafeZip.CreateEntry('valid.txt')
         $entry = $unsafeZip.CreateEntry('../escape.txt')
         $writer = [IO.StreamWriter]::new($entry.Open())
         try { $writer.Write('must not escape') } finally { $writer.Dispose() }
     } finally { $unsafeZip.Dispose() }
+    Invoke-Cli @('x', 'unsafe.zip', 'valid.txt', '-zip-backend=zlib-rs', '-oselected-unsafe', '-y') -ExpectedExit 2 | Out-Null
+    if (Test-Path -LiteralPath (Join-Path $scratch 'selected-unsafe')) { throw 'Unsafe unselected path bypassed validation' }
     Invoke-Cli @('e', 'unsafe.zip', '-ounsafe-out', '-y') -ExpectedExit 2 | Out-Null
     if (Test-Path -LiteralPath (Join-Path $scratch 'escape.txt')) { throw 'Path traversal escaped destination' }
     Write-Host 'PASS flattened extraction rejects path traversal'
