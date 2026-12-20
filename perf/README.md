@@ -75,7 +75,7 @@ Build with `cargo build --release --locked --bin archive-rclick-cli`. Install
 ```powershell
 python perf/compare_tools.py --runs 3
 python perf/compare_tools.py --extract-only --case single --case large --case select-many --runs 5
-python perf/compare_tools.py --extract-only --case bulk-flat --case bulk --runs 3
+python perf/compare_tools.py --extract-only --case bulk-flat --case bulk --case bulk-deep --runs 3
 python perf/compare_tools.py --case single --case random --case large --case mixed --runs 3
 python perf/compare_tools.py --case random --case gzip --case hybrid --case mixed --case single --runs 3
 python perf/compare_tools.py --case selective --case select100k --case select-nested --case select-many --runs 5
@@ -93,7 +93,9 @@ hexadecimal text with gzip before benchmarking. The hybrid case alternates
 For full extraction timings, `--extract-only` skips timed creation. The single
 and large inputs are checked to contain exactly one DEFLATE file. The
 extraction-only bulk-flat and bulk cases contain 2,000 files in one directory
-and 5,000 files across 50 subdirectories respectively. Each file is a 2 KiB
+and 5,000 files across 50 subdirectories respectively. The bulk-deep case
+interleaves 2,000 files across 200 leaf directories, five levels below the
+output root. Each file is a 2 KiB
 DEFLATE-compressed log. The expected digest is computed from the source bytes.
 
 The selection cases use stored ZIP entries with short numeric payloads to

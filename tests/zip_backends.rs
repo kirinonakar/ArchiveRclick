@@ -647,3 +647,52 @@ fn stored_deflate_blocks_can_precede_and_follow_compressed_data() {
         .unwrap();
     assert!(actual == expected);
 }
+
+#[test]
+fn nested_batches_share_new_parents_and_preserve_existing_conflicts() {
+    let engine = engine();
+    let work = tempfile::tempdir().unwrap();
+    let source = work.path().join("nested.zip");
+    let mut zip = zip::ZipWriter::new(fs::File::create(&source).unwrap());
+    let opts = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    // Interleave siblings and cross the four-worker batch boundary. Include
+    // explicit directory entries after their contents, as some writers do.
+    for i in 0..540 {
+        let name = format!("tree/group{}/leaf/{i}.txt", i % 9);
+        zip.start_file(&name, opts).unwrap();
+        zip.write_all(name.as_bytes()).unwrap();
+    }
+    zip.add_directory("tree/group2/leaf/", opts).unwrap();
+    zip.add_directory("tree/empty/", opts).unwrap();
+    zip.finish().unwrap();
+    for backend in [ZipBackend::ZlibRs, ZipBackend::ZlibNg] {
+        let out = work.path().join(backend.registry_key());
+        fs::create_dir_all(out.join("tree/group0/leaf")).unwrap();
+        fs::write(out.join("tree/group0/leaf/0.txt"), b"existing").unwrap();
+        fs::write(out.join("tree/group1"), b"blocking file").unwrap();
+        let summary = extract(
+            &engine,
+            &source,
+            &out,
+            &ExtractOptions {
+                threads: ThreadCount::Four,
+                zip_backend: backend,
+                conflict_policy: InitialConflictPolicy::SkipAll,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(summary.entries_skipped, 61);
+        assert_eq!(fs::read(out.join("tree/group1")).unwrap(), b"blocking file");
+        assert!(out.join("tree/empty").is_dir());
+        for i in 0..540 {
+            if i % 9 == 1 {
+                continue;
+            }
+            let name = format!("tree/group{}/leaf/{i}.txt", i % 9);
+            let expected = if i == 0 { "existing" } else { &name };
+            assert_eq!(fs::read_to_string(out.join(&name)).unwrap(), expected);
+        }
+    }
+}

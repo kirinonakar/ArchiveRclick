@@ -220,6 +220,40 @@ impl ExtractionRoot {
         Ok(Self { pinned })
     }
 
+    /// Only a successfully created directory can be assumed to have no
+    /// pre-existing children. Keep it open without delete sharing for the batch.
+    pub(crate) fn create_empty_parent(
+        &self,
+        root: &Path,
+        parent: &Path,
+    ) -> ArchiveResult<Option<File>> {
+        ensure_parent_directories(root, parent)?;
+        match fs::create_dir(parent) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(None),
+            Err(e) => return Err(ArchiveError::io(parent, e)),
+        }
+        ensure_no_reparse_ancestors(root, parent)?;
+        let handle = match OpenOptions::new()
+            .read(true)
+            .share_mode(3) // FILE_SHARE_READ | FILE_SHARE_WRITE
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(parent)
+        {
+            Ok(handle) => handle,
+            Err(_) => return Ok(None), // use normal per-file validation
+        };
+        let metadata = handle.metadata().map_err(|e| ArchiveError::io(parent, e))?;
+        if is_reparse(&metadata) {
+            return Err(ArchiveError::ReparsePoint(parent.to_owned()));
+        }
+        if !metadata.is_dir() {
+            return Ok(None);
+        }
+        self.verify(root, &handle, parent)?;
+        Ok(Some(handle))
+    }
+
     pub(crate) fn verify(&self, root: &Path, file: &File, subject: &Path) -> ArchiveResult<()> {
         match &self.pinned {
             Some((_, resolved)) => verify_resolved_file(root, resolved, file, subject),

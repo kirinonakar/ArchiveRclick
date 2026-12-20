@@ -3,7 +3,7 @@ use super::*;
 use crate::archive::path_safety::{OutputPath, inspect_output_path};
 use crate::archive::{ExtractSelection, ZipBackend, libarchive::output};
 use rayon::prelude::*;
-use std::{io, os::windows::fs::FileExt};
+use std::{collections::HashMap, io, os::windows::fs::FileExt};
 use zip::{CompressionMethod, ZipArchive, read::ZipReadOptions};
 
 // Clones share immutable handles, but maintain independent logical positions.
@@ -445,6 +445,41 @@ fn extract_file(
     progress.advance(job, current, 0, true)
 }
 
+// Directory setup costs scale with the number of distinct parents, not
+// the number of small files. Limit the handles to one batch and only skip
+// per-file probes for parents that we created and verified ourselves.
+fn prepare_fresh_folders(
+    batch: &[Job],
+    root: &Path,
+    verified_root: &output::ExtractionRoot,
+    pool: &rayon::ThreadPool,
+    cancel: &CancellationToken,
+) -> ArchiveResult<HashMap<PathBuf, File>> {
+    let parents: HashSet<_> = batch
+        .iter()
+        .filter(|job| !job.directory)
+        .filter_map(|job| job.relative.parent())
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .collect();
+    ensure_no_reparse_ancestors(root, root)?;
+    pool.install(|| {
+        parents
+            .into_par_iter()
+            .map(|parent| {
+                check_cancel(cancel)?;
+                let path = root.join(parent);
+                if !matches!(inspect_output_path(root, &path, true)?, OutputPath::Missing) {
+                    return Ok(None);
+                }
+                Ok(verified_root
+                    .create_empty_parent(root, &path)?
+                    .map(|handle| (path, handle)))
+            })
+            .collect::<ArchiveResult<Vec<_>>>()
+    })
+    .map(|folders| folders.into_iter().flatten().collect())
+}
+
 /// None requests the native fallback for ZIP methods other than STORE/DEFLATE.
 /// Unsupported methods are detected before creating any output paths.
 pub(super) fn extract(
@@ -634,7 +669,19 @@ pub(super) fn extract(
     let mut skipped = 0;
     // Resolve conflicts serially, then decode distinct files in parallel. A shared
     // metadata clone is cheap; each chunk reuses its reader and 1 MiB output buffer.
-    let batch_size = if workers == 1 { 1 } else { workers * 32 };
+    let nested_small = files >= 128
+        && total <= files as u64 * 64 * 1024
+        && jobs
+            .iter()
+            .any(|job| job.relative.components().nth(1).is_some());
+    // Give work stealing several chunks per worker across directory boundaries.
+    let batch_size = if workers == 1 {
+        1
+    } else if nested_small {
+        (workers * 128).min(4096)
+    } else {
+        workers * 32
+    };
     let mut sequential_archive = archive.clone();
     let sequential_size = if pool.is_none() {
         jobs.iter().map(|job| job.size).max().unwrap_or(0)
@@ -643,12 +690,26 @@ pub(super) fn extract(
     };
     let mut sequential_buffer = vec![0; stream_buffer_size(sequential_size)];
     for batch in jobs.chunks(batch_size) {
+        let fresh = if let Some(pool) = pool.as_ref().filter(|_| nested_small) {
+            prepare_fresh_folders(batch, &root, &verified_root, pool, cancel)?
+        } else {
+            HashMap::new()
+        };
+        prepared.extend(fresh.keys().cloned());
         let mut ready = Vec::with_capacity(batch.len());
         // Only independent paths reach the pool. Inspect them concurrently,
         // but preserve archive order for prompts and directory creation.
         let inspect = |job: &Job| {
             check_cancel(cancel)?;
             let target = root.join(&job.relative);
+            if !job.directory
+                && !fresh.is_empty()
+                && target.parent().is_some_and(|p| fresh.contains_key(p))
+            {
+                // extract_file still uses create_new and verifies the opened
+                // handle before writing. A late collision cannot overwrite.
+                return Ok((target, OutputPath::Missing));
+            }
             ensure_no_reparse_ancestors(&root, &root)?;
             let status = inspect_output_path(&root, &target, job.directory)?;
             Ok::<_, ArchiveError>((target, status))
@@ -685,14 +746,16 @@ pub(super) fn extract(
                     skipped += 1;
                     continue;
                 }
-                if prepared.insert(target.parent().expect("validated target").to_owned()) {
+                let parent = target.parent().expect("validated target");
+                if !prepared.contains(parent) {
                     output::ensure_parent_directories(&root, &target)?;
+                    prepared.insert(parent.to_owned());
                 }
                 ready.push((job, replace));
             }
         }
         let results = if let Some(pool) = &pool {
-            let chunk_size = ready.len().div_ceil(workers).max(1);
+            let chunk_size = ready.len().div_ceil(workers).clamp(1, 32);
             pool.install(|| {
                 ready
                     .par_chunks(chunk_size)

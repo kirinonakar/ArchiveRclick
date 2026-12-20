@@ -1,5 +1,21 @@
 # ArchiveRclick CLI comparison on Windows
 
+## Nested folders with small files
+
+Core i5-13600K, ArchiveRclick 1.3.7 with zlib-rs, 7-Zip 26.06, Bandizip 7.47 Beta and KingZip 1.9.6. The saved 1.3.6 baseline includes the previous bulk extraction optimizations. The intervening commit fbabb3c only changed the package version. Both runs use compressed 2 KiB log files, a new output directory per run, automatic threading and warm caches. The first case uses consecutive names in each folder. The second interleaves 200 leaf folders under five levels of directories.
+
+Median wall time in milliseconds includes process startup and extraction. Tool order rotates. All file names and SHA-256 hashes were checked after every run, including the excluded warm-up. Verification and cleanup are outside the timed interval.
+
+| Files and leaf folders | Baseline | ArchiveRclick | 7-Zip | Bandizip | KingZip | Time saved vs baseline |
+|---|---:|---:|---:|---:|---:|---:|
+| 5,000 files in 50 folders | 1,692.25 | 1,057.78 | 3,171.79 | 2,473.66 | 1,339.24 | 37.5% |
+| 2,000 files in 200 folders | 682.97 | 477.41 | 1,076.26 | 970.85 | 575.55 | 30.1% |
+
+
+```powershell
+python perf/compare_tools.py --baseline path/to/archive-rclick-cli.exe --extract-only --case bulk --case bulk-deep --runs 3
+```
+
 ## Bulk extraction and single DEFLATE streams
 
 Intel Core i5-13600K, ArchiveRclick 1.3.6 with zlib-rs, 7-Zip 26.06, Bandizip 7.47 Beta and KingZip 1.9.6. Baseline includes the selection changes from the preceding run. Medians in milliseconds include CLI launch and file I/O. Each case uses one shared input, a fresh output folder, rotating tool order and one excluded warm-up. Paths and SHA-256 hashes were checked outside the timed interval. OS caches were warm.

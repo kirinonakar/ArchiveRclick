@@ -15,7 +15,7 @@ import zipfile
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--baseline", type=Path)
 parser.add_argument("--runs", type=int, default=3)
-parser.add_argument("--case", action="append", choices=["small", "mixed", "single", "7z", "selective", "large", "random", "gzip", "hybrid", "select100k", "select-many", "select-nested", "select-deflate", "tiny", "bulk", "bulk-flat"])
+parser.add_argument("--case", action="append", choices=["small", "mixed", "single", "7z", "selective", "large", "random", "gzip", "hybrid", "select100k", "select-many", "select-nested", "select-deflate", "tiny", "bulk", "bulk-flat", "bulk-deep"])
 parser.add_argument("--zlib-ng", action="store_true", help="include ArchiveRclick zlib-ng on ZIP cases")
 parser.add_argument("--extract-only", action="store_true", help="only extract and verify the common input")
 parser.add_argument("--local-only", action="store_true")
@@ -110,7 +110,7 @@ def selective(root, case):
     total = 100000 if case in ("select100k", "select-nested", "select-deflate") else 20000
     if case == "tiny":
         total = 600
-    bulk = case in ("bulk", "bulk-flat")
+    bulk = case in ("bulk", "bulk-flat", "bulk-deep")
     if bulk:
         total = 5000 if case == "bulk" else 2000
     selected = 100 if case == "select-many" else 1
@@ -124,6 +124,10 @@ def selective(root, case):
                 name = f"project/section{i // 1000}/{name}"
             if case == "bulk":
                 name = f"project/section{i // 100}/{name}"
+            if case == "bulk-deep":
+                # Interleave 200 leaves under shared ancestors, ten files per leaf.
+                leaf = i % 200
+                name = f"project/tree{leaf // 40}/group{leaf // 10}/assets/leaf{leaf}/{name}"
             data = str(i).encode()
             if bulk or case == "select-deflate":
                 data = (f"row {i:06d}: log entry for test\n".encode() * 80)[:2048]
@@ -156,7 +160,7 @@ def extract_runs(root, case, archive, expected, members=None):
 for case in args.case or ["small", "mixed", "single", "7z"]:
     with tempfile.TemporaryDirectory(dir=results) as tmp:
         root = Path(tmp).resolve()
-        if case in ("selective", "select100k", "select-many", "select-nested", "select-deflate", "tiny", "bulk", "bulk-flat"):
+        if case in ("selective", "select100k", "select-many", "select-nested", "select-deflate", "tiny", "bulk", "bulk-flat", "bulk-deep"):
             selective(root, case)
             continue
         fixture(root / "data", case)
